@@ -6,7 +6,7 @@ const {
   stripSkillPromptIgnoredBlocks,
   SKILL_TEXT_EXTENSIONS: USER_SKILL_TEXT_EXTENSIONS
 } = require("./SkillFileParser");
-const { BUILTIN_SKILLS, getBuiltinSkill } = require("./BuiltinSkills");
+const { BUILTIN_SKILLS, getBuiltinSkill, findBuiltinSkillSource } = require("./BuiltinSkills");
 
 const DEFAULT_SKILL_FOLDER_PATH = "codriver/skills";
 const LEGACY_HIDDEN_SKILL_FOLDER_PATH = ".codriver/skills";
@@ -112,7 +112,8 @@ class SkillFolderLoader {
     if (!isVaultFolder(createdDirectory) && !isVaultFolder(this.getAbstractFileByPath(skillDirectory))) {
       throw new Error(`Unable to create the skill folder: ${skillDirectory}`);
     }
-    if (this.getAbstractFileByPath(skillPath)) {
+    const directory = this.getAbstractFileByPath(skillDirectory);
+    if (this.getAbstractFileByPath(skillPath) || this.getAbstractFileByPath(skillDirectory) !== directory) {
       throw createDuplicateSkillError(skillName, skillPath);
     }
 
@@ -127,14 +128,22 @@ class SkillFolderLoader {
 
   async ensureBuiltinSkills(sources, assertCurrent) {
     let created = false;
+    const errors = [];
     for (const builtin of BUILTIN_SKILLS) {
-      const override = sources.some((source) => {
-        try { return parseSkillMarkdown(source.content).metadata.name === builtin.id; }
-        catch { return false; }
-      });
-      if (!override) created = (await this.ensureBuiltinSkill(builtin.id, assertCurrent)).created || created;
+      if (findBuiltinSkillSource(builtin, sources, this.directory)) continue;
+      try {
+        const result = await this.ensureBuiltinSkill(builtin.id, assertCurrent);
+        created = result.created || created;
+        if (result.referenceError) errors.push(result.referenceError);
+      } catch (error) {
+        assertCurrent();
+        errors.push({
+          path: `${this.directory}/${builtin.id}/SKILL.md`,
+          message: error instanceof Error ? error.message : "Unable to initialize the built-in skill."
+        });
+      }
     }
-    return created;
+    return { created, errors };
   }
 
   async ensureBuiltinSkill(id, assertCurrent) {
@@ -158,23 +167,50 @@ class SkillFolderLoader {
     if (typeof this.vault?.create !== "function" || typeof this.vault?.createFolder !== "function") {
       throw new Error("Installing a built-in skill requires Obsidian Vault APIs.");
     }
-    await this.ensureDirectory(assertCurrent);
+    const root = await this.ensureDirectory(assertCurrent);
     assertCurrent();
-    if (!this.getAbstractFileByPath(skillDirectory)) {
-      await this.vault.createFolder(skillDirectory);
+    const skillFolder = folder ?? await this.vault.createFolder(skillDirectory);
+    const assertSkillFolderCurrent = () => {
       assertCurrent();
-    }
-    if (!isVaultFolder(this.getAbstractFileByPath(skillDirectory))) {
-      throw new Error("The built-in skill folder is unavailable.");
-    }
-    if (this.getAbstractFileByPath(skillDirectory).children.length > 0) {
+      if (this.directory !== directory || this.getAbstractFileByPath(directory) !== root ||
+          !isVaultFolder(skillFolder) || this.getAbstractFileByPath(skillDirectory) !== skillFolder) {
+        throw new Error("The built-in skill folder changed during installation.");
+      }
+    };
+    assertSkillFolderCurrent();
+    if (skillFolder.children.length > 0) {
       throw new Error("The built-in skill folder changed during installation. Existing files were preserved.");
     }
     if (this.getAbstractFileByPath(skillPath)) throw createDuplicateSkillError(skill.id, skillPath);
-    assertCurrent();
     const file = await this.vault.create(skillPath, skill.content);
     assertCurrent();
-    return { created: true, path: skillPath, file };
+    const referenceDirectory = `${skillDirectory}/references`;
+    const referencePath = `${referenceDirectory}/${skill.reference.name}`;
+    const assertSkillFileCurrent = () => {
+      assertSkillFolderCurrent();
+      if (!isVaultFile(file) || this.getAbstractFileByPath(skillPath) !== file) {
+        throw new Error("The built-in skill file changed during installation.");
+      }
+    };
+    try {
+      assertSkillFileCurrent();
+      if (this.getAbstractFileByPath(referenceDirectory)) throw createDuplicateSkillError(skill.id);
+      const referenceFolder = await this.vault.createFolder(referenceDirectory);
+      assertSkillFileCurrent();
+      if (!isVaultFolder(referenceFolder) || this.getAbstractFileByPath(referenceDirectory) !== referenceFolder ||
+          this.getAbstractFileByPath(referencePath)) {
+        throw new Error("The built-in reference folder changed during installation.");
+      }
+      await this.vault.create(referencePath, skill.reference.content);
+      assertCurrent();
+      return { created: true, path: skillPath, file };
+    } catch {
+      assertCurrent();
+      return { created: true, path: skillPath, file, referenceError: {
+        path: referencePath,
+        message: "Unable to initialize the optional built-in skill reference. Existing files were preserved."
+      } };
+    }
   }
 
   getSkillFile(path) {

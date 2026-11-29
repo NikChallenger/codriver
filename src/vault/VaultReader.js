@@ -34,34 +34,6 @@ class VaultReader {
     };
   }
 
-  getActiveMarkdownContextInfo() {
-    const file = this.getActiveFile();
-    if (!file) {
-      return {
-        available: false,
-        path: null,
-        label: "No active Markdown note",
-        reason: "No active Markdown note is open."
-      };
-    }
-
-    if (file.extension !== "md") {
-      return {
-        available: false,
-        path: file.path,
-        label: "Active file is not Markdown",
-        reason: "The active file is not a Markdown note."
-      };
-    }
-
-    return {
-      available: true,
-      path: file.path,
-      label: file.path,
-      reason: ""
-    };
-  }
-
   getActiveNoteContextInfo() {
     const file = this.getActiveFile();
     if (!file) return {
@@ -74,39 +46,6 @@ class VaultReader {
       reason: "The active file is not a Markdown note or Canvas."
     };
     return { available: true, path: file.path, label: file.path, reason: "" };
-  }
-
-  getActiveMarkdownContextLabel() {
-    return this.getActiveMarkdownContextInfo().label;
-  }
-
-  async readActiveMarkdownContext() {
-    const file = this.getActiveFile();
-    if (!file) {
-      return {
-        included: false,
-        reason: "No active Markdown note is open.",
-        path: null,
-        content: ""
-      };
-    }
-
-    if (file.extension !== "md") {
-      return {
-        included: false,
-        reason: "The active file is not a Markdown note.",
-        path: file.path,
-        content: ""
-      };
-    }
-
-    const content = await this.readFile(file);
-    return {
-      included: true,
-      reason: "",
-      path: file.path,
-      content
-    };
   }
 
   async readMentionedMarkdownContext(text) {
@@ -127,6 +66,20 @@ class VaultReader {
       path: file.path,
       content
     };
+  }
+
+  async readLinkedMarkdownContexts(text, sourcePath = "") {
+    const contexts = [];
+    const seen = new Set();
+    for (const match of text.matchAll(/(?<!\\)\[\[([^\[\]\r\n]+)\]\]/g)) {
+      const target = match[1].split(/[|#]/, 1)[0].trim();
+      if (!target) continue;
+      const file = this.app.metadataCache?.getFirstLinkpathDest?.(target, sourcePath);
+      if (file?.extension !== "md" || seen.has(file.path)) continue;
+      seen.add(file.path);
+      contexts.push({ included: true, path: file.path, content: await this.readFile(file) });
+    }
+    return contexts;
   }
 
   async readMarkdownPath(path) {
@@ -1319,6 +1272,35 @@ const DIRECT_OBSIDIAN_METHODS = Object.freeze([
   "fileManager.generateMarkdownLink"
 ]);
 const DIRECT_API_BLOCKED_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const DIRECT_API_PATH_KEY = /^[A-Za-z_$][\w$]*$/;
+const isDirectProxy = loadDirectProxyCheck();
+
+function loadDirectProxyCheck() {
+  try {
+    return require("util").types?.isProxy;
+  } catch {
+    return undefined;
+  }
+}
+
+function listDirectPluginIdentities(app) {
+  const registry = app?.plugins?.plugins;
+  if (!registry || typeof registry !== "object" || isDirectProxy?.(registry)) return [];
+  const ids = Object.keys(registry).sort();
+  if (ids.length > 1000) throw new Error("Installed plugin catalog exceeds the API limit.");
+  const plugins = [];
+  for (const id of ids) {
+    const instance = Object.getOwnPropertyDescriptor(registry, id)?.value;
+    if (!instance || id === "codriver" || isDirectProxy?.(instance)) continue;
+    const manifest = Object.getOwnPropertyDescriptor(instance, "manifest")?.value;
+    const safeManifest = manifest && typeof manifest === "object" && !isDirectProxy?.(manifest) ? manifest : null;
+    const name = safeManifest ? Object.getOwnPropertyDescriptor(safeManifest, "name")?.value : "";
+    const version = safeManifest ? Object.getOwnPropertyDescriptor(safeManifest, "version")?.value : "";
+    plugins.push({ id, instance, name: typeof name === "string" && name ? name : id,
+      version: typeof version === "string" ? version : "" });
+  }
+  return plugins;
+}
 
 // This boundary controls CoDriver dispatch, not the authority of installed plugins.
 class DirectApiAccess {
@@ -1327,22 +1309,29 @@ class DirectApiAccess {
     this.identities = new WeakMap();
     this.nextIdentity = 1;
     this.busy = false;
-    this.dataviewQuery = this.captureDataviewQuery();
-    this.dataviewBaselineCaptured = Boolean(this.dataviewQuery);
     this.vaultRevision = null;
     this.vaultEvents = [];
     if (typeof app.vault?.on === "function" && typeof app.vault?.offref === "function") {
-      this.vaultRevision = 0;
-      for (const event of ["create", "modify", "delete", "rename"]) {
-        this.vaultEvents.push(app.vault.on(event, () => { this.vaultRevision++; }));
+      try {
+        for (const event of ["create", "modify", "delete", "rename"]) {
+          const ref = app.vault.on(event, () => {
+            if (this.vaultRevision !== null) this.vaultRevision++;
+          });
+          if (ref == null) throw new Error("Vault revision observer is unavailable.");
+          this.vaultEvents.push(ref);
+        }
+        this.vaultRevision = 0;
+      } catch {
+        this.dispose();
       }
     }
   }
 
   dispose() {
-    for (const ref of this.vaultEvents) this.app.vault.offref(ref);
-    this.vaultEvents = [];
     this.vaultRevision = null;
+    for (const ref of this.vaultEvents.splice(0)) {
+      try { this.app.vault.offref(ref); } catch { /* Observation remains inactive. */ }
+    }
   }
 
   identity(object) {
@@ -1351,63 +1340,18 @@ class DirectApiAccess {
     return this.identities.get(object);
   }
 
-  captureDataviewQuery() {
-    try {
-      const plugin = Object.getOwnPropertyDescriptor(this.app.plugins?.plugins, "dataview")?.value;
-      if (plugin?.manifest?.version !== "0.5.68") return null;
-      const api = getDirectDataProperty(plugin, "api");
-      const method = getDirectDataProperty(api, "query");
-      return typeof method === "function" ? { plugin, api, method } : null;
-    } catch { return null; }
-  }
-
-  // A retention classification only. This never grants permission or changes dispatch.
-  readEvidenceBinding(input) {
-    if (input?.target !== "plugin") return "";
-    if (input.method === undefined && (input.args === undefined || (Array.isArray(input.args) && !input.args.length))) {
-      return "descriptor-discovery";
-    }
-    const baseline = this.dataviewQuery;
-    if (!baseline || input.pluginId !== "dataview" || input.method !== "api.query") return "";
-    const args = input.args;
-    if (!Array.isArray(args) || args.length < 1 || args.length > 2 ||
-      !isRetainableDataviewDql(args[0]) ||
-      (args.length === 2 && (typeof args[1] !== "string" || args[1].length > 1000))) return "";
-    try {
-      const current = this.captureDataviewQuery();
-      const resolved = this.resolveMethod(input);
-      if (!current || current.plugin !== baseline.plugin || current.api !== baseline.api ||
-        current.method !== baseline.method || resolved.receiver !== baseline.api || resolved.method !== baseline.method) return "";
-      return JSON.stringify(["dataview-dql-0.5.68", this.identity(current.plugin), this.identity(current.api), this.identity(current.method)]);
-    } catch { return ""; }
-  }
-
   plugins() {
-    const registry = this.app.plugins?.plugins;
-    if (!registry || typeof registry !== "object") return [];
-    const ids = Object.keys(registry).sort();
-    if (ids.length > 1000) throw new Error("Installed plugin catalog exceeds the API limit.");
-    return ids.filter((id) => registry[id] && id !== "codriver").map((id) => ({ id, instance: registry[id] }));
+    return listDirectPluginIdentities(this.app);
   }
 
   binding(settings) {
-    // Plugins can finish loading after CoDriver. Pin at most once, before the
-    // first request catalog; never adopt a replacement during an active chain.
-    if (!this.dataviewBaselineCaptured && settings.enableDirectPluginApiAccess === true) {
-      const plugin = Object.getOwnPropertyDescriptor(this.app.plugins?.plugins || {}, "dataview")?.value;
-      const candidate = this.captureDataviewQuery();
-      if (candidate || (plugin && plugin.manifest?.version !== "0.5.68")) {
-        this.dataviewQuery = candidate;
-        this.dataviewBaselineCaptured = true;
-      }
-    }
     return JSON.stringify([
       settings.enableDirectObsidianApiAccess === true,
       settings.allowAutomaticDirectObsidianApiAccess === true,
       settings.enableDirectPluginApiAccess === true,
       normalizeDirectPluginApiSettings(settings.directPluginApiSettings),
       settings.enableDirectPluginApiAccess === true
-        ? this.plugins().map(({ id, instance }) => [id, this.identity(instance), this.identity(Object.getOwnPropertyDescriptor(instance, "api")?.value), String(instance.manifest?.version || "").slice(0, 80)])
+        ? this.plugins().map(({ id, instance, version }) => [id, this.identity(instance), this.identity(Object.getOwnPropertyDescriptor(instance, "api")?.value), version.slice(0, 80)])
         : []
     ]);
   }
@@ -1420,40 +1364,59 @@ class DirectApiAccess {
     } catch { return "unavailable"; }
   }
 
+  capturePluginMethodBindings(settings) {
+    const bindings = new Map();
+    if (!isDirectProxy || this.vaultRevision === null || settings.enableDirectPluginApiAccess !== true) return bindings;
+    // Bound the snapshot separately from exact-path execution. It is only evidence.
+    const enabled = this.plugins().filter(({ id }) => settings.directPluginApiSettings?.[id]?.enabled === true);
+    for (const { id, instance } of enabled.slice(0, 32)) {
+      const methods = new Map();
+      discoverDirectMethods(instance, this.getBlockedPluginObjects(instance), (path, receiver, method) => {
+        methods.set(path, JSON.stringify([this.identity(receiver), this.identity(method)]));
+      });
+      bindings.set(id, methods);
+    }
+    return bindings;
+  }
+
   resolveMethod(input) {
     const path = parseDirectMethodPath(input.method);
     const plugin = input.target === "plugin" ? this.plugins().find((item) => item.id === input.pluginId)?.instance : null;
     let receiver = input.target === "obsidian" ? this.app : plugin;
-    const blocked = new Set();
+    let blocked;
     if (input.target === "plugin") {
       if (!plugin) throw new Error("The requested plugin API is unavailable.");
-      // Block direct traversal into known host/other-plugin objects, not opaque plugin internals.
-      for (const key of ["vault", "workspace", "fileManager", "metadataCache", "plugins", "secretStorage", "commands"]) {
-        const descriptor = Object.getOwnPropertyDescriptor(this.app, key);
-        if (descriptor && Object.hasOwn(descriptor, "value") && descriptor.value) blocked.add(descriptor.value);
-      }
-      blocked.add(this.app);
-      const registry = this.app.plugins?.plugins;
-      if (registry) {
-        blocked.add(registry);
-        for (const id of Object.keys(registry)) {
-          const instance = Object.getOwnPropertyDescriptor(registry, id)?.value;
-          if (!instance || instance === plugin) continue;
-          blocked.add(instance);
-          const api = Object.getOwnPropertyDescriptor(instance, "api")?.value;
-          if (api) blocked.add(api);
-        }
-      }
+      blocked = this.getBlockedPluginObjects(plugin);
     }
     const check = (value) => {
-      if (blocked.has(value)) throw new Error("Direct API paths cannot traverse host objects or another plugin.");
+      if (blocked?.has(value)) throw new Error("Direct API paths cannot traverse host objects or another plugin.");
       return value;
     };
     check(receiver);
-    for (const key of path.slice(0, -1)) receiver = check(getDirectDataProperty(receiver, key));
-    const method = check(getDirectDataProperty(receiver, path[path.length - 1]));
+    for (const key of path.slice(0, -1)) receiver = check(getDirectDataProperty(receiver, key, blocked));
+    const method = check(getDirectDataProperty(receiver, path[path.length - 1], blocked));
     if (typeof method !== "function") throw new Error("The requested API method is unavailable.");
     return { receiver, method };
+  }
+
+  getBlockedPluginObjects(plugin) {
+    const blocked = new Set([this.app]);
+    for (const key of ["vault", "workspace", "fileManager", "metadataCache", "plugins", "secretStorage", "commands"]) {
+      const value = Object.getOwnPropertyDescriptor(this.app, key)?.value;
+      if (value) blocked.add(value);
+    }
+    const registry = this.app.plugins?.plugins;
+    if (!registry) return blocked;
+    blocked.add(registry);
+    for (const id of Object.keys(registry)) {
+      const instance = Object.getOwnPropertyDescriptor(registry, id)?.value;
+      if (!instance || instance === plugin) continue;
+      blocked.add(instance);
+      if (isDirectProxy?.(instance)) continue;
+      const api = Object.getOwnPropertyDescriptor(instance, "api")?.value;
+      if (api) blocked.add(api);
+    }
+    return blocked;
   }
 
   availabilityMessage(input, settings) {
@@ -1462,7 +1425,8 @@ class DirectApiAccess {
     if (!this.app.plugins?.plugins || typeof this.app.plugins.plugins !== "object") return "Plugin list is unavailable. Reload Obsidian and retry.";
     if (!input.pluginId && !input.method) return "";
     if (typeof input.pluginId !== "string" || !input.pluginId) return "Specify the plugin ID. Discover loaded plugins first.";
-    if (settings.directPluginApiSettings?.[input.pluginId]?.enabled === false) return "This plugin's API is disabled in CoDriver Settings > MCP > Plugins.";
+    if (input.pluginId === "codriver") return "The requested plugin API is unavailable.";
+    if (settings.directPluginApiSettings?.[input.pluginId]?.enabled !== true) return "This plugin's API is disabled in CoDriver Settings > MCP > Plugins.";
     if (!this.plugins().some(({ id }) => id === input.pluginId)) return "Plugin API unavailable: plugin is not loaded in Obsidian. Enable it in Community plugins and retry.";
     return "";
   }
@@ -1474,7 +1438,7 @@ class DirectApiAccess {
     if (!input.pluginId && !input.method) return true;
     const plugin = this.plugins().find(({ id }) => id === input.pluginId);
     const permission = settings.directPluginApiSettings?.[input.pluginId];
-    const version = plugin?.instance.manifest?.version;
+    const version = plugin?.version;
     return typeof version === "string" && version.length > 0 && permission?.allowAutomaticExecution === true && permission.autoVersion === version;
   }
 
@@ -1495,7 +1459,11 @@ class DirectApiAccess {
     let receiver = this.app;
     if (input.target === "plugin") {
       if (!input.pluginId && !input.method) {
-        return this.result(this.plugins().filter(({ id }) => options.settings.directPluginApiSettings?.[id]?.enabled !== false).map(({ id, instance }) => ({ id, name: instance.manifest?.name || id, version: instance.manifest?.version || "" })), options.limit);
+        const enabled = this.plugins()
+          .filter(({ id }) => options.settings.directPluginApiSettings?.[id]?.enabled === true)
+          .map(({ id, name, version }) => ({ id, name, version }));
+        options.onDispatch?.();
+        return this.result(enabled, options.limit);
       }
       if (typeof input.pluginId !== "string") throw new Error("Set an exact loaded pluginId.");
       receiver = this.plugins().find((item) => item.id === input.pluginId)?.instance;
@@ -1504,8 +1472,10 @@ class DirectApiAccess {
       throw new Error("Obsidian API calls do not accept pluginId.");
     }
     if (input.method === undefined) {
-      const methods = input.target === "obsidian" ? DIRECT_OBSIDIAN_METHODS : discoverDirectMethods(receiver);
-      return this.result({ methods }, options.limit);
+      options.onDispatch?.();
+      if (input.target === "obsidian") return this.result({ methods: DIRECT_OBSIDIAN_METHODS }, options.limit);
+      if (!isDirectProxy) return this.result({ methods: [], notice: "Plugin method discovery is unavailable in this runtime. Use a known exact method path." }, options.limit);
+      return this.result(discoverDirectMethods(receiver, this.getBlockedPluginObjects(receiver)), options.limit);
     }
     if (input.target === "obsidian" && !DIRECT_OBSIDIAN_METHODS.includes(input.method)) {
       throw new Error("Use the specialized CoDriver tool for vault reads, searches, metadata, writes, moves, deletion and opening. Other direct Obsidian methods are unavailable.");
@@ -1519,6 +1489,7 @@ class DirectApiAccess {
     this.busy = true;
     try {
       // No eval, detached function call or JavaScript callback reconstruction.
+      options.onDispatch?.();
       let value = await Reflect.apply(method, receiver, converted);
       check();
       if (input.target === "obsidian" && input.method === "workspace.getLeavesOfType") {
@@ -1544,53 +1515,6 @@ class DirectApiAccess {
   }
 }
 
-// Conservative subset of string DQL for evidence retention, not a DQL validator or
-// execution sandbox. Unsupported syntax still dispatches under normal API consent,
-// but invalidates evidence. Never accept object ASTs or arbitrary callback values.
-function isRetainableDataviewDql(source) {
-  if (typeof source !== "string" || source.length > 60000 || !/^(TABLE|LIST|TASK|CALENDAR)\b/i.test(source.trim())) return false;
-  const tokens = [];
-  const lexer = /\s+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z_][A-Za-z_0-9-]*|\d+(?:\.\d+)?|=>|!=|<=|>=|[()[\]{},.:+*/%=<>!-]/gy;
-  let position = 0;
-  while (position < source.length) {
-    lexer.lastIndex = position;
-    const match = lexer.exec(source);
-    if (!match) return false;
-    position = lexer.lastIndex;
-    if (!/^\s+$/.test(match[0])) tokens.push(match[0]);
-    if (tokens.length > 8000) return false;
-  }
-  const functions = new Set(["length", "date", "typeof", "choice", "contains", "object", "list", "array", "map", "filter"]);
-  const grouping = new Set(["WHERE", "AND", "OR", "NOT", "BY", "FLATTEN", "LIMIT", "TABLE", "LIST", "TASK", "CALENDAR"]);
-  const valueEnd = (token) => token && (/^[A-Za-z_0-9"']/.test(token) || token === ")" || token === "]" || token === "}");
-  let scanBudget = 32000;
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    if (/^(constructor|prototype|__proto__)$/i.test(token)) return false;
-    // No computed property access or invocation of values/member methods.
-    if (token === "[" && valueEnd(tokens[i - 1]) && !grouping.has(tokens[i - 1]?.toUpperCase())) return false;
-    if (token !== "(") continue;
-    const previous = tokens[i - 1];
-    if (!valueEnd(previous)) continue;
-    if (grouping.has(previous?.toUpperCase())) continue;
-    if (!functions.has(previous) || tokens[i - 2] === ".") return false;
-    if (previous !== "map" && previous !== "filter") continue;
-    let depth = 0;
-    let comma = -1;
-    for (let j = i + 1; j < tokens.length; j++) {
-      if (--scanBudget < 0) return false;
-      if (["(", "[", "{"].includes(tokens[j])) depth++;
-      if ([")", "]", "}"].includes(tokens[j])) { if (depth === 0) break; depth--; }
-      if (tokens[j] === "," && depth === 0) { comma = j; break; }
-    }
-    if (comma < 0 || tokens[comma + 1] !== "(") return false;
-    let end = comma + 2;
-    while (/^[A-Za-z_][A-Za-z_0-9]*$/.test(tokens[end] || "") || tokens[end] === ",") end++;
-    if (tokens[end] !== ")" || tokens[end + 1] !== "=>") return false;
-  }
-  return true;
-}
-
 function parseDirectMethodPath(value) {
   if (typeof value !== "string" || value.length > 240 || !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) throw new Error("Use a dot-separated API method path.");
   const path = value.split(".");
@@ -1598,10 +1522,11 @@ function parseDirectMethodPath(value) {
   return path;
 }
 
-function getDirectDataProperty(object, key) {
+function getDirectDataProperty(object, key, blocked) {
   if (!object || !["object", "function"].includes(typeof object) || DIRECT_API_BLOCKED_KEYS.has(key)) throw new Error("The requested API path is unavailable.");
   let current = object;
   for (let depth = 0; current && current !== Object.prototype && current !== Function.prototype && depth < 8; depth++) {
+    if (blocked && (blocked.has(current) || isDirectProxy?.(current))) break;
     const descriptor = Object.getOwnPropertyDescriptor(current, key);
     if (descriptor) {
       if (!Object.hasOwn(descriptor, "value")) throw new Error("API accessor paths are unsupported. Use an explicit method.");
@@ -1612,24 +1537,42 @@ function getDirectDataProperty(object, key) {
   throw new Error("The requested API path is unavailable.");
 }
 
-function discoverDirectMethods(object, prefix = "", depth = 0, methods = []) {
-  if (!object || depth > 2 || methods.length >= 100) return methods;
-  const seen = new Set();
-  let current = object;
-  for (let level = 0; current && current !== Object.prototype && level < 4; level++) {
-    for (const key of Object.getOwnPropertyNames(current)) {
-      if (seen.has(key) || DIRECT_API_BLOCKED_KEYS.has(key) || !/^[A-Za-z_$][\w$]*$/.test(key)) continue;
-      seen.add(key);
-      const descriptor = Object.getOwnPropertyDescriptor(current, key);
-      if (!descriptor || !Object.hasOwn(descriptor, "value")) continue;
-      const path = prefix + key;
-      if (typeof descriptor.value === "function") methods.push(path);
-      else if (depth === 0 && ["api", "templater"].includes(key)) discoverDirectMethods(descriptor.value, path + ".", depth + 1, methods);
-      if (methods.length >= 100) return methods;
+function discoverDirectMethods(plugin, blocked, onMethod) {
+  const methods = [];
+  const queue = [{ object: plugin, prefix: "", ancestors: [] }];
+  let propertiesRemaining = 2000;
+  let truncated = false;
+  for (const { object, prefix, ancestors } of queue) {
+    if (!object || typeof object !== "object" || blocked.has(object) || isDirectProxy(object)) continue;
+    const seen = new Set();
+    let current = object;
+    for (let level = 0; current && current !== Object.prototype && current !== Function.prototype && level < 8; level++) {
+      if (blocked.has(current) || isDirectProxy(current)) break;
+      const keys = Object.getOwnPropertyNames(current).slice(0, propertiesRemaining + 1).sort();
+      for (const key of keys) {
+        if (--propertiesRemaining < 0 || methods.length >= 100) return { methods, truncated: true };
+        if (seen.has(key) || DIRECT_API_BLOCKED_KEYS.has(key) || !DIRECT_API_PATH_KEY.test(key)) continue;
+        seen.add(key);
+        const descriptor = Object.getOwnPropertyDescriptor(current, key);
+        if (!descriptor || !Object.hasOwn(descriptor, "value")) continue;
+        const value = descriptor.value;
+        const path = prefix + key;
+        if (path.length > 240 || !value || blocked.has(value) || isDirectProxy(value)) continue;
+        if (typeof value === "function") {
+          methods.push(path);
+          onMethod?.(path, object, value);
+        } else if (typeof value === "object" && !Array.isArray(value) && value !== object && !ancestors.includes(value)) {
+          if (ancestors.length < 7 && queue.length < 256) {
+            queue.push({ object: value, prefix: path + ".", ancestors: [...ancestors, object] });
+          } else {
+            truncated = true;
+          }
+        }
+      }
+      current = Object.getPrototypeOf(current);
     }
-    current = Object.getPrototypeOf(current);
   }
-  return methods;
+  return truncated ? { methods, truncated } : { methods };
 }
 
 function convertDirectArgument(value, app, depth = 0) {
@@ -1728,12 +1671,13 @@ function normalizeDirectPluginApiSettings(value) {
     const permission = value[id];
     if (!permission || typeof permission !== "object" || Array.isArray(permission)) continue;
     const version = typeof permission.autoVersion === "string" && permission.autoVersion.length <= 80 ? permission.autoVersion : "";
-    result[id] = { enabled: permission.enabled !== false, allowAutomaticExecution: permission.allowAutomaticExecution === true && !!version, autoVersion: version };
+    result[id] = { enabled: permission.enabled === true, allowAutomaticExecution: permission.allowAutomaticExecution === true && !!version, autoVersion: version };
   }
   return result;
 }
 
 module.exports = {
+  listDirectPluginIdentities,
   normalizeDirectPluginApiSettings,
   DirectApiAccess,
   DIRECT_OBSIDIAN_METHODS,

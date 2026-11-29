@@ -1,7 +1,8 @@
 const { Platform } = require("obsidian");
 const { OPENAI_COMPATIBLE_PROVIDER_TYPE } = require("../../constants");
-const { OpenAiCompatibleClient } = require("./OpenAiCompatibleClient");
+const { OpenAiCompatibleClient, getCatalogEffortSettings } = require("./OpenAiCompatibleClient");
 const { OpenAiCompatibleTranscriptionAdapter } = require("./OpenAiCompatibleTranscriptionAdapter");
+const { getOpenAiReasoningEffortOptions } = require("../OpenAiReasoningEffort");
 
 class OpenAiCompatibleProvider {
   constructor(settings, options = {}) {
@@ -13,7 +14,20 @@ class OpenAiCompatibleProvider {
     this.supportsStreaming = !enableCors || desktopCorsStreaming;
     this.allowResponseRetries = !enableCors;
     this.defaultModel = settings.model;
+    this.legacyEffort = parseOptionalString(settings.reasoningEffort);
+    this.legacyEffortModel = settings.reasoningEffortModel ?? settings.model;
     this.models = Array.isArray(settings.models) ? settings.models : [];
+    this.modelReasoningEfforts = new Map();
+    if (Array.isArray(settings.modelReasoningEfforts)) {
+      const listed = new Set(this.models);
+      for (const entry of settings.modelReasoningEfforts) {
+        if (!Array.isArray(entry)) continue;
+        const [model, levels] = entry;
+        if (!listed.has(model) || !Array.isArray(levels)) continue;
+        const options = getCatalogEffortSettings(settings.endpoint, model, levels);
+        if (options.size) this.modelReasoningEfforts.set(model, options);
+      }
+    }
     this.hiddenModels = Array.isArray(settings.hiddenModels) ? settings.hiddenModels : [];
     this.apiKeySecretName = settings.apiKeySecretName;
     this.endpoint = settings.endpoint;
@@ -27,6 +41,7 @@ class OpenAiCompatibleProvider {
       topP: settings.topP,
       topK: settings.topK,
       reasoningEffort: settings.reasoningEffort,
+      reasoningEffortModel: this.legacyEffort ? this.legacyEffortModel : undefined,
       enableCors,
       desktopCorsStreaming
     });
@@ -38,8 +53,7 @@ class OpenAiCompatibleProvider {
       requestOptions: {
         temperature: parseOptionalNumber(settings.temperature),
         top_p: parseOptionalNumber(settings.topP),
-        top_k: parseOptionalInteger(settings.topK),
-        reasoning_effort: resolveReasoningEffort(settings)
+        top_k: parseOptionalInteger(settings.topK)
       }
     });
   }
@@ -52,8 +66,23 @@ class OpenAiCompatibleProvider {
     return this.secretStorage.getSecret(this.apiKeySecretName) ?? "";
   }
 
+  getReasoningEffortOptions(model) {
+    return this.client.baseUrl === "https://api.openai.com/v1"
+      ? getOpenAiReasoningEffortOptions(model)
+      : [...(this.modelReasoningEfforts.get(model)?.keys() ?? [])];
+  }
+
+  getLegacyReasoningEffort(model) {
+    if (model === this.legacyEffortModel && this.getReasoningEffortOptions(model).includes(this.legacyEffort)) return this.legacyEffort;
+  }
+
   async sendMessage(request) {
+    if (request.reasoningEffort && !this.getReasoningEffortOptions(request.model).includes(request.reasoningEffort)) {
+      throw new Error("The selected reasoning effort is unavailable for this model.");
+    }
     return this.client.createChatCompletion(request.model, request.messages, request.signal, {
+      reasoningEffort: this.modelReasoningEfforts.get(request.model)?.get(request.reasoningEffort) ?? request.reasoningEffort,
+      legacyReasoningEffort: request.model && request.model === this.legacyEffortModel ? this.legacyEffort : undefined,
       nativeTools: request.nativeTools,
       providerContext: request.providerContext,
       continuationMessages: request.continuationMessages,
@@ -109,10 +138,6 @@ function parseOptionalInteger(value) {
 
 function parseOptionalString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function resolveReasoningEffort(settings) {
-  return parseOptionalString(settings?.reasoningEffort);
 }
 
 function fingerprintSecret(value) {

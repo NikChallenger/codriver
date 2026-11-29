@@ -354,7 +354,8 @@ class McpOAuthService {
     const state = this.state(server.id), generation = state.generation;
     const authorization = await this.headers(server, options.signal, options.onDiagnosticSecret);
     this.assertCurrent(server, generation, options.signal);
-    const { onDiagnosticHeaders, onDiagnosticSecret, ...requestOptions } = options;
+    const { onDiagnosticHeaders, onDiagnosticSecret, canDispatchTool, ...requestOptions } = options;
+    if (canDispatchTool && !canDispatchTool()) throw new McpOAuthError("cancelled");
     try { onDiagnosticHeaders?.(authorization); } catch { /* Diagnostics are best effort. */ }
     const response = await this.request({ ...requestOptions, url: server.endpoint, headers: { ...options.headers, ...authorization }, maxBytes: 8388608 });
     if ([401, 403].includes(response.status)) { state.blocked = true; state.status = "Reconnect required"; await this.log(server, "authorization.failed", { httpStatus: response.status, errorCode: "reconnect" }); throw new McpOAuthError("reconnect"); }

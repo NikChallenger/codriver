@@ -9,6 +9,12 @@ const {
 } = require("../StreamingTransport");
 
 const MAX_NATIVE_TOOL_DIAGNOSTIC_NAMES = 40;
+const ORDERED_REASONING_LEVELS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+// The native LM Studio catalog and Chat Completions use different values for this tested GGUF model.
+const VERIFIED_LM_STUDIO_MODEL = "qwen/qwen3.5-9b";
+const LM_STUDIO_CHAT_EFFORT = new Map([["off", "none"], ["on", "medium"]]);
+const LM_STUDIO_EFFORTS = Object.freeze([...LM_STUDIO_CHAT_EFFORT.keys()]);
+const OLLAMA_MODEL_INFO_BATCH_SIZE = 4;
 const SAFE_RESPONSE_HEADER_NAMES = new Set([
   "openai-request-id",
   "request-id",
@@ -22,6 +28,95 @@ function endpointGuidance(baseUrl) {
   }
 
   return `Use an OpenAI-compatible base URL, for example ${DEFAULT_OPENAI_COMPATIBLE_BASE_URL}.`;
+}
+
+function isOpenRouterEndpoint(endpoint) {
+  return String(endpoint ?? "").replace(/\/$/, "") === "https://openrouter.ai/api/v1";
+}
+
+function isLocalLmStudioEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.port !== "1234" || !["/v1", "/v1/"].includes(url.pathname) ||
+    url.username || url.password || url.search || url.hash) return false;
+
+  const host = url.hostname;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const [first, second] = host.split(".").map(Number);
+    return first === 127 || first === 10 || (first === 192 && second === 168) ||
+      (first === 172 && second >= 16 && second <= 31) || (first === 169 && second === 254);
+  }
+  return host === "localhost" || host.endsWith(".local") || host === "[::1]" || /^\[(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(host);
+}
+
+function isDeepSeekEndpoint(endpoint) {
+  return /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/.test(endpoint ?? "");
+}
+
+function isLocalOllamaEndpoint(endpoint) {
+  return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):11434\/v1\/?$/.test(endpoint ?? "");
+}
+
+function supportsCatalogEffortDiscovery(endpoint) {
+  return isOpenRouterEndpoint(endpoint) || isLocalLmStudioEndpoint(endpoint) ||
+    isDeepSeekEndpoint(endpoint) || isLocalOllamaEndpoint(endpoint);
+}
+
+function getNamedEffortLevels(values) {
+  const levels = [...new Set(values.filter((value) => typeof value === "string" &&
+    /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(value) && !["default", "none"].includes(value.toLowerCase())))];
+  if (levels.every((level) => ORDERED_REASONING_LEVELS.includes(level))) {
+    levels.sort((left, right) => ORDERED_REASONING_LEVELS.indexOf(left) - ORDERED_REASONING_LEVELS.indexOf(right));
+  }
+  return levels;
+}
+
+function getCatalogEffortSettings(endpoint, model, values) {
+  if (isLocalOllamaEndpoint(endpoint)) {
+    const names = getNamedEffortLevels(values);
+    const settings = new Map();
+    if (values.includes(false)) settings.set("off", "none");
+    for (const name of names) {
+      if (!settings.has(name)) settings.set(name, name);
+    }
+    if (values.includes(true) && !names.length) settings.set("on", "medium");
+    return settings.size >= 2 ? settings : new Map();
+  }
+  if (isDeepSeekEndpoint(endpoint)) {
+    const levels = getNamedEffortLevels(values);
+    return levels.length >= 2 ? new Map(levels.map((level) => [level, level])) : new Map();
+  }
+  const supported = isOpenRouterEndpoint(endpoint) ? ORDERED_REASONING_LEVELS
+    : isLocalLmStudioEndpoint(endpoint) && model === VERIFIED_LM_STUDIO_MODEL ? LM_STUDIO_EFFORTS : [];
+  return new Map(supported.filter((level) => values.includes(level)).map((level) => [level, level]));
+}
+
+function getOpenRouterModelEfforts(entries) {
+  const models = new Map();
+  for (const entry of entries) {
+    const id = entry?.id;
+    const reasoning = entry?.reasoning;
+    const supported = reasoning?.supported_efforts === null ? ORDERED_REASONING_LEVELS : reasoning?.supported_efforts;
+    if (typeof id !== "string" || !id.trim() || id.length > 200 || !Array.isArray(supported)) continue;
+    const levels = ORDERED_REASONING_LEVELS.filter((level) => supported.includes(level) && !(level === "none" && reasoning.mandatory === true));
+    if (levels.length) models.set(id, levels);
+  }
+  return [...models];
+}
+
+function getDeepSeekModelEfforts(entries) {
+  const models = new Map();
+  for (const entry of entries) {
+    const levels = entry?.effort?.supported_levels;
+    if (typeof entry?.id !== "string" || !/^[\x21-\x7e]{1,200}$/.test(entry.id) || !Array.isArray(levels)) continue;
+    const supported = getNamedEffortLevels(levels);
+    if (supported.length >= 2) models.set(entry.id, supported);
+  }
+  return [...models];
 }
 
 class OpenAiCompatibleClient {
@@ -53,10 +148,15 @@ class OpenAiCompatibleClient {
   }
 
   async listModels() {
+    return (await this.testConnection()).models;
+  }
+
+  async testConnection() {
+    const headers = await this.createHeaders();
     const response = await requestUrl({
       url: `${this.baseUrl}/models`,
       method: "GET",
-      headers: await this.createHeaders()
+      headers
     });
 
     if (response.status < 200 || response.status >= 300) {
@@ -68,18 +168,67 @@ class OpenAiCompatibleClient {
       throw new Error(`The provider responded, but not with an OpenAI-compatible model list. ${endpointGuidance(this.baseUrl)}`);
     }
 
-    return data.data
+    const models = data.data
       .map((model) => model?.id ?? model?.name)
       .filter((modelId) => typeof modelId === "string" && modelId.trim().length > 0);
-  }
 
-  async testConnection() {
-    const models = await this.listModels();
-
+    let modelReasoningEfforts;
+    if (isOpenRouterEndpoint(this.baseUrl)) {
+      modelReasoningEfforts = getOpenRouterModelEfforts(data.data);
+    } else if (isDeepSeekEndpoint(this.baseUrl)) {
+      modelReasoningEfforts = getDeepSeekModelEfforts(data.data);
+    } else if (isLocalOllamaEndpoint(this.baseUrl)) {
+      modelReasoningEfforts = await this.loadOllamaModelEfforts(models, headers);
+    } else if (isLocalLmStudioEndpoint(this.baseUrl) && models.includes(VERIFIED_LM_STUDIO_MODEL)) {
+      modelReasoningEfforts = await this.loadLmStudioModelEffort(headers);
+    }
     return {
       modelCount: models.length,
-      models
+      models,
+      ...(modelReasoningEfforts ? { modelReasoningEfforts } : {})
     };
+  }
+
+  async loadLmStudioModelEffort(headers) {
+    try {
+      const response = await requestUrl({
+        url: new URL("/api/v1/models", this.baseUrl).href, method: "GET", headers
+      });
+      if (response.status !== 200 || !Array.isArray(response.json?.models)) return [];
+      const model = response.json.models.find((entry) =>
+        entry?.key === VERIFIED_LM_STUDIO_MODEL && entry.type === "llm" && entry.format === "gguf");
+      const allowed = model?.capabilities?.reasoning?.allowed_options;
+      if (Array.isArray(allowed) && LM_STUDIO_EFFORTS.every((effort) => allowed.includes(effort))) {
+        return [[VERIFIED_LM_STUDIO_MODEL, LM_STUDIO_EFFORTS]];
+      }
+    } catch {
+      // The compatible model list remains usable on servers without the native catalog.
+    }
+    return [];
+  }
+
+  async loadOllamaModelEfforts(models, headers) {
+    const result = [];
+    const url = new URL("/api/show", this.baseUrl).href;
+    const ids = [...new Set(models.filter((model) => /^[\x21-\x7e]{1,200}$/.test(model)))];
+    for (let index = 0; index < ids.length; index += OLLAMA_MODEL_INFO_BATCH_SIZE) {
+      const entries = await Promise.all(ids.slice(index, index + OLLAMA_MODEL_INFO_BATCH_SIZE).map(async (model) => {
+        try {
+          const response = await requestUrl({
+            url, method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify({ model })
+          });
+          const values = response.json?.thinking?.values;
+          if (response.status !== 200 || !Array.isArray(values)) return null;
+          const levels = [...new Set([...getNamedEffortLevels(values), ...values.filter((value) => typeof value === "boolean")])];
+          return getCatalogEffortSettings(this.baseUrl, model, levels).size >= 2 ? [model, levels] : null;
+        } catch {
+          return null;
+        }
+      }));
+      result.push(...entries.filter(Boolean));
+    }
+    return result;
   }
 
   async createChatCompletion(model, messages, signal = null, options = {}) {
@@ -95,6 +244,18 @@ class OpenAiCompatibleClient {
       ...this.requestOptions,
       stream: false
     };
+    if (options.reasoningEffort) {
+      if (isOpenRouterEndpoint(this.baseUrl)) {
+        body.reasoning = { effort: options.reasoningEffort };
+      } else {
+        const lmStudioEffort = isLocalLmStudioEndpoint(this.baseUrl) && model === VERIFIED_LM_STUDIO_MODEL
+          ? LM_STUDIO_CHAT_EFFORT.get(options.reasoningEffort) : undefined;
+        body.reasoning_effort = lmStudioEffort ?? options.reasoningEffort;
+        if (isDeepSeekEndpoint(this.baseUrl)) body.thinking = { type: "enabled" };
+      }
+    } else if (options.legacyReasoningEffort) {
+      body.reasoning_effort = options.legacyReasoningEffort;
+    }
     if (nativeTools.length > 0) {
       body.tools = nativeTools.map(createOpenAiToolDeclaration);
       body.tool_choice = "auto";
@@ -556,10 +717,6 @@ function normalizeRequestOptions(options) {
 
   if (Number.isInteger(options?.top_k) && options.top_k > 0) {
     normalized.top_k = options.top_k;
-  }
-
-  if (typeof options?.reasoning_effort === "string" && options.reasoning_effort.trim()) {
-    normalized.reasoning_effort = options.reasoning_effort.trim();
   }
 
   return normalized;
@@ -1290,5 +1447,7 @@ function redactSensitiveText(value) {
 }
 
 module.exports = {
-  OpenAiCompatibleClient
+  OpenAiCompatibleClient,
+  getCatalogEffortSettings,
+  supportsCatalogEffortDiscovery
 };

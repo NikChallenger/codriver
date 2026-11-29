@@ -4,7 +4,7 @@ const { ConnectionRemoval, ConnectionRemovalError } = require("./settings/Connec
 const { ReleaseNotes } = require("./views/ReleaseNotes");
 const { normalizeReleaseNotesVersion } = require("./settings/ReleaseNotesSettings");
 const { ChatController, COMMAND_ACTION_SESSION_MODE } = require("./chat/ChatController");
-const { BUILTIN_SKILLS, getBuiltinSkill } = require("./skills/BuiltinSkills");
+const { bindBuiltinSkillSources, getBuiltinSkill } = require("./skills/BuiltinSkills");
 const {
   DEFAULT_MAX_MCP_TOOLS,
   DEFAULT_SETTINGS,
@@ -43,7 +43,10 @@ const {
   VIEW_TYPE_CODRIVER
 } = require("./constants");
 const { ProviderRegistry } = require("./providers/ProviderRegistry");
+const { ChatGptConnection } = require("./providers/chatgpt/ChatGptConnection");
+const { ChatGptConnectionError, canUseDesktopOAuth } = require("./providers/chatgpt/ChatGptOAuth");
 const { OpenAiCompatibleProvider } = require("./providers/openai-compatible/OpenAiCompatibleProvider");
+const { supportsCatalogEffortDiscovery } = require("./providers/openai-compatible/OpenAiCompatibleClient");
 const { GeminiProvider } = require("./providers/gemini/GeminiProvider");
 const { AnthropicProvider } = require("./providers/anthropic/AnthropicProvider");
 const { SessionStorage } = require("./chat/SessionStorage");
@@ -174,6 +177,7 @@ function normalizeSettings(settings) {
   }
 
   settings.skillSettings = normalizeSkillSettings(settings.skillSettings);
+  delete settings.ignoredPluginApiSkills;
   delete settings.suggestBuiltinSkills;
   delete settings.builtinSkillSuggestionsShown;
   settings.commandSettings = normalizeSkillSettings(settings.commandSettings);
@@ -307,6 +311,10 @@ function normalizeProviderSettings(provider, index = 0) {
   } else {
     delete normalizedProvider.enableCors;
   }
+  if (providerType !== OPENAI_PROVIDER_TYPE || !supportsCatalogEffortDiscovery(endpoint) ||
+    !Array.isArray(provider?.modelReasoningEfforts)) {
+    delete normalizedProvider.modelReasoningEfforts;
+  }
 
   if (providerType === ANTHROPIC_PROVIDER_TYPE) {
     normalizedProvider.endpoint = DEFAULT_ANTHROPIC_BASE_ENDPOINT;
@@ -343,6 +351,14 @@ function normalizeProviderSettings(provider, index = 0) {
     delete normalizedProvider.enableGroundedCustomTools;
     delete normalizedProvider.maxOutputTokens;
     normalizedProvider.reasoningEffort = normalizeReasoningEffort(provider?.reasoningEffort);
+  }
+
+  if (normalizedProvider.reasoningEffort || normalizedProvider.thinkingLevel) {
+    normalizedProvider.reasoningEffortModel = typeof provider?.reasoningEffortModel === "string"
+      ? provider.reasoningEffortModel
+      : normalizedProvider.model;
+  } else {
+    delete normalizedProvider.reasoningEffortModel;
   }
 
   delete normalizedProvider.apiKey;
@@ -664,6 +680,13 @@ function isPlainObject(value) {
 
 class CoDriverPlugin extends Plugin {
   async onload() {
+    this.setChatStartupPending(true);
+    if (typeof window !== "undefined") {
+      this.registerDomEvent(window, "beforeunload", () => {
+        this.windowClosing = true;
+        this.setChatStartupPending(true);
+      });
+    }
     this.settings = cloneDefaultSettings();
     this.providerRegistry = new ProviderRegistry();
     this.chatController = null;
@@ -753,10 +776,12 @@ class CoDriverPlugin extends Plugin {
   }
 
   onunload() {
+    if (!this.windowClosing) this.setChatStartupPending(false);
     this.diagnosticLogger?.dispose();
     this.chatController?.cancelVoiceInput?.();
     this.chatController?.directApiAccess?.dispose();
     this.mcpOAuthService?.dispose();
+    this.chatGptConnection?.cancel();
     this.releaseNotes?.dispose();
     this.commandActionModal?.close?.();
     this.commandActionModal = null;
@@ -768,6 +793,7 @@ class CoDriverPlugin extends Plugin {
       guardCanvasWrite: (file, before) => createCanvasWriteGuard(this.app, file, before),
       mcpCredentialService: this.getMcpCredentialService(),
       mcpOAuthService: this.getMcpOAuthService(),
+      getChatGptConnection: () => this.getChatGptConnection(),
       getPlatform: () => Platform.isMobile ? "mobile" : "desktop",
 
       isStdioMcpSupported: () => this.isStdioMcpSupported(),
@@ -813,7 +839,10 @@ class CoDriverPlugin extends Plugin {
       this.sessionStorage,
       diagnostics,
       async () => this.saveSettings(),
-      this.createChatRuntimeSupport({ sessionMode: COMMAND_ACTION_SESSION_MODE })
+      this.createChatRuntimeSupport({
+        sessionMode: COMMAND_ACTION_SESSION_MODE,
+        initialChatGptSelection: this.chatController.getChatGptPlanState()
+      })
     );
     controller.loadCommands(this.chatController.commands);
     const selectedCommand = controller.getCommandChoices().find((item) => item.id === command?.id);
@@ -856,7 +885,8 @@ class CoDriverPlugin extends Plugin {
     this.providerCredentialService = new ProviderCredentialService(this.app?.secretStorage);
     const savedSettings = await this.loadData();
     const needsSkillOfferCleanup = Object.hasOwn(savedSettings ?? {}, "suggestBuiltinSkills") ||
-      Object.hasOwn(savedSettings ?? {}, "builtinSkillSuggestionsShown");
+      Object.hasOwn(savedSettings ?? {}, "builtinSkillSuggestionsShown") ||
+      Object.hasOwn(savedSettings ?? {}, "ignoredPluginApiSkills");
     const needsMaxMcpToolsMigration = Boolean(savedSettings) && !Object.prototype.hasOwnProperty.call(
       savedSettings,
       "maxMcpTools"
@@ -971,6 +1001,48 @@ class CoDriverPlugin extends Plugin {
       }
     });
     return this.mcpOAuthService;
+  }
+
+  getChatGptConnection() {
+    this.chatGptConnection ??= new ChatGptConnection({
+      storage: this.app?.secretStorage,
+      onChange: (kind) => {
+        this.chatController?.handleChatGptConnectionChange(kind);
+        void this.commandActionModal?.chatController?.notifyStateChanged();
+      },
+      getRuntimeProblem: () => {
+        if (Platform?.isMobile) return "ChatGPT sign-in is unavailable on mobile.";
+        if (!Platform?.isDesktopApp || (!Platform.isWin && !Platform.isLinux && !Platform.isMacOS)) {
+          return "ChatGPT sign-in requires Obsidian Desktop on Windows, Linux, or macOS.";
+        }
+        if (!requireApiVersion?.("1.11.5")) return "Update Obsidian to 1.11.5 or later to use protected Secret Storage.";
+        if (!canUseDesktopOAuth()) return "This Obsidian installation does not provide the required desktop networking and cryptography.";
+        if (typeof globalThis.navigator?.locks?.request !== "function") return "This Obsidian installation does not support ChatGPT connection locking.";
+        let electron;
+        try {
+          electron = require("electron");
+        } catch { /* The browser opener may be unavailable in the desktop runtime. */ }
+        if (typeof electron?.shell?.openExternal !== "function") return "CoDriver cannot open the system browser from this Obsidian installation.";
+        if (!Platform.isLinux && !Platform.isMacOS) return "";
+        try {
+          // Obsidian Desktop exposes main-process Safe Storage through its Electron bridge.
+          const safeStorage = electron.safeStorage ?? electron.remote?.safeStorage;
+          const supportedBackend = !Platform.isLinux ||
+            ["gnome_libsecret", "kwallet", "kwallet5", "kwallet6"].includes(safeStorage?.getSelectedStorageBackend?.());
+          if (supportedBackend && safeStorage?.isEncryptionAvailable?.() === true &&
+            this.app?.secretStorage?.isEncryptionAvailable?.() === true) return "";
+        } catch { /* An unavailable bridge cannot confirm encrypted storage. */ }
+        return Platform.isLinux
+          ? "ChatGPT sign-in requires encrypted Obsidian Secret Storage on Linux. Check GNOME Keyring or KWallet."
+          : "ChatGPT sign-in requires encrypted Obsidian Secret Storage on macOS. Check access to Keychain.";
+      },
+      withLock: (name, action) => globalThis.navigator.locks.request(name, { ifAvailable: true }, (lock) => {
+        if (!lock) throw new ChatGptConnectionError("busy");
+        return action();
+      }),
+      openBrowser: (url) => require("electron").shell.openExternal(url)
+    });
+    return this.chatGptConnection;
   }
 
   getProviderCredentialService() {
@@ -1170,7 +1242,22 @@ class CoDriverPlugin extends Plugin {
     } catch {
       // Workspace initialization is best-effort and must not block the plugin UI.
     }
-    this.refreshChatViews();
+    try {
+      this.refreshChatViews();
+    } finally {
+      this.setChatStartupPending(false);
+    }
+    void this.chatController?.preloadChatGptModels();
+  }
+
+  setChatStartupPending(pending) {
+    if (typeof document === "undefined") return;
+    document.body?.classList?.toggle("codriver-chat-initializing", pending);
+    if (pending) {
+      for (const view of document.querySelectorAll?.(".codriver-chat-view") ?? []) {
+        view.classList.remove("codriver-chat-ready");
+      }
+    }
   }
 
   getStdioMcpRuntimeSupport() {
@@ -1212,12 +1299,6 @@ class CoDriverPlugin extends Plugin {
       server.transport = MCP_HTTP_TRANSPORT;
     }
     return server;
-  }
-
-  async addProvider(type) {
-    const provider = await this.saveProviderDraft(this.createProviderDraft(type));
-
-    return provider;
   }
 
   async saveProviderDraft(draft) {
@@ -1609,18 +1690,6 @@ class CoDriverPlugin extends Plugin {
     }
   }
 
-  async selectProviderModel(providerId, modelId) {
-    const provider = this.getProviderSettings(providerId);
-    if (!provider) {
-      return;
-    }
-
-    provider.model = modelId;
-    this.settings.selectedProviderId = provider.id;
-    this.settings.selectedModelId = modelId;
-    await this.saveSettings();
-  }
-
   async updateAudioTranscriptionSettings(update) {
     const current = normalizeAudioTranscriptionSettings(this.settings.audioTranscription);
     const next = normalizeAudioTranscriptionSettings({
@@ -1664,6 +1733,9 @@ class CoDriverPlugin extends Plugin {
     this.settings.selectedProviderId = provider.id;
     this.settings.selectedModelId = getPreferredVisibleProviderModel(provider);
     await this.saveSettings();
+    if (this.chatController?.getPreferredChatGptSelection()) {
+      return this.chatController.setDefaultChatGptSelection(null);
+    }
   }
 
   getConnectionRemoval() {
@@ -1788,110 +1860,6 @@ class CoDriverPlugin extends Plugin {
     }
   }
 
-  async discoverProviderModels(providerId) {
-    const providerSettings = this.getProviderSettings(providerId);
-    if (!providerSettings) {
-      return {
-        ok: false,
-        message: "Provider is not configured.",
-        models: []
-      };
-    }
-
-    if (!providerSettings.endpoint) {
-      return {
-        ok: false,
-        message: "Set a provider endpoint before loading models.",
-        models: []
-      };
-    }
-
-    try {
-      const provider = this.createProvider(providerSettings);
-      const models = await provider.listModels();
-      providerSettings.models = models;
-
-      if (models.length > 0) {
-        const selectedModel = models.includes(providerSettings.model)
-          ? providerSettings.model
-          : models[0];
-
-        providerSettings.model = selectedModel;
-        this.settings.selectedProviderId = providerSettings.id;
-        this.settings.selectedModelId = selectedModel;
-      }
-
-      await this.saveSettings();
-
-      if (models.length === 0) {
-        return {
-          ok: false,
-          message: "Connected to the provider, but no models were returned.",
-          models
-        };
-      }
-
-      return {
-        ok: true,
-        message: `Loaded ${models.length} model(s).`,
-        models
-      };
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : "Unknown model discovery error.";
-      return {
-        ok: false,
-        message: `Unable to load models. ${detail}`,
-        models: []
-      };
-    }
-  }
-
-  async testProviderConnection(providerId) {
-    const providerSettings = this.getProviderSettings(providerId);
-    if (!providerSettings) {
-      return {
-        ok: false,
-        message: "Provider is not configured."
-      };
-    }
-
-    if (!providerSettings.endpoint) {
-      return {
-        ok: false,
-        message: "Set a provider endpoint before testing the connection."
-      };
-    }
-
-    try {
-      const provider = this.createProvider(providerSettings);
-      const result = await provider.testConnection();
-      providerSettings.models = result.models;
-      if (result.models.length > 0) {
-        const selectedModel = result.models.includes(providerSettings.model)
-          ? providerSettings.model
-          : result.models[0];
-
-        providerSettings.model = selectedModel;
-        this.settings.selectedProviderId = providerSettings.id;
-        this.settings.selectedModelId = selectedModel;
-      }
-      await this.saveSettings();
-
-      const modelText = `Model list endpoint responded with ${result.modelCount} model(s).`;
-
-      return {
-        ok: true,
-        message: `Connected to the provider. ${modelText}`
-      };
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : "Unknown connection error.";
-      return {
-        ok: false,
-        message: `Unable to connect to the provider. ${detail}`
-      };
-    }
-  }
-
   async testProviderDraftConnection(draft) {
     if (normalizeProviderType(draft?.type) === OPENAI_PROVIDER_TYPE) {
       const endpointError = getOpenAiCompatibleEndpointError(draft?.endpoint);
@@ -1928,7 +1896,8 @@ class CoDriverPlugin extends Plugin {
       return {
         ok: true,
         message: `Connected to the provider. ${modelText}`,
-        models: result.models
+        models: result.models,
+        ...(result.modelReasoningEfforts ? { modelReasoningEfforts: result.modelReasoningEfforts } : {})
       };
     } catch (error) {
       return {
@@ -2024,13 +1993,13 @@ class CoDriverPlugin extends Plugin {
       assertCurrent();
       const initialSources = Array.isArray(loadResult) ? loadResult : loadResult?.sources ?? [];
       sources = initialSources;
-      errors.push(...(Array.isArray(loadResult) ? [] : loadResult?.errors ?? []));
-      if (await loader.ensureBuiltinSkills(initialSources, assertCurrent)) {
+      const installation = await loader.ensureBuiltinSkills(initialSources, assertCurrent);
+      errors.push(...installation.errors);
+      if (installation.created) {
         loadResult = await loader.loadSkillSources();
         assertCurrent();
-        errors.length = 0;
-        errors.push(...(Array.isArray(loadResult) ? [] : loadResult?.errors ?? []));
       }
+      errors.push(...(Array.isArray(loadResult) ? [] : loadResult?.errors ?? []));
       if (Array.isArray(loadResult)) {
         sources = loadResult;
       } else {
@@ -2046,10 +2015,7 @@ class CoDriverPlugin extends Plugin {
     if (loader !== this.skillFolderLoader || directory !== this.settings.skillFolderPath) {
       return { loaded: [], errors: [{ path: directory, message: "The skills folder changed. Reload skills again." }] };
     }
-    sources = sources.map((source) => ({ ...source,
-      builtinId: BUILTIN_SKILLS.find((skill) => source.skillPath === `${directory}/${skill.id}/SKILL.md`)?.id
-    }));
-    const result = this.chatController.loadExternalSkillSources(sources);
+    const result = this.chatController.loadExternalSkillSources(bindBuiltinSkillSources(sources, directory));
     result.errors.push(...errors);
     this.skillReloadResult = result;
     if (showNotice) {

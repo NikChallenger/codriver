@@ -22,6 +22,11 @@ class ModelPickerPopover {
     const listId = `codriver-model-list-${++modelListSequence}`;
     // Keep modal focus containment and stacking ownership intact.
     this.host = this.button.closest(".modal") ?? doc.body;
+    if (this.options.useViewportBounds && this.host !== doc.body) {
+      const modal = this.host;
+      modal.addClass("codriver-provider-picker-open");
+      this.listeners.push(() => modal.removeClass("codriver-provider-picker-open"));
+    }
     this.element = this.host.createDiv({
       cls: this.options.compact ? "codriver-model-popover codriver-model-popover-compact" : "codriver-model-popover",
       attr: { id: `${listId}-dialog`, role: "dialog", "aria-label": this.options.label }
@@ -46,10 +51,9 @@ class ModelPickerPopover {
         "aria-controls": listId
       }
     });
-    if (this.options.searchFirst) {
-      this.element.addClass("codriver-picker-search-first");
-      this.list = this.element.createDiv(listOptions);
-    }
+    this.search.value = this.options.initialState?.query ?? "";
+    if (this.options.searchFirst) this.list = this.element.createDiv(listOptions);
+    this.options.renderFooter?.(this.element);
     this.listen(this.search, "input", () => { this.activeValue = null; this.renderOptions(); });
     this.listen(this.element, "keydown", (event) => this.handleKeydown(event));
     for (const name of ["pointerdown", "focusin"]) {
@@ -63,12 +67,18 @@ class ModelPickerPopover {
       this.listen(this.window.visualViewport, "resize", () => this.position());
       this.listen(this.window.visualViewport, "scroll", () => this.position());
     }
-    this.renderOptions();
-    if (this.element && !this.mobile) this.search.focus();
+    this.renderOptions(this.options.initialState?.scrollTop);
+    if (this.element && !this.mobile) this.search.focus({ preventScroll: true });
     this.position();
   }
 
-  renderOptions() {
+  updateGroups(groups) {
+    if (!this.element || JSON.stringify(groups) === JSON.stringify(this.options.groups)) return;
+    this.options.groups = groups;
+    this.renderOptions(this.list.scrollTop);
+  }
+
+  renderOptions(scrollTop) {
     const query = this.search.value.trim().toLocaleLowerCase();
     const groups = this.options.groups.map((group) => ({
       ...group,
@@ -86,7 +96,8 @@ class ModelPickerPopover {
     let activeOption = null;
     let index = 0;
     for (const group of groups) {
-      const groupEl = this.list.createDiv({ attr: { role: "group", "aria-label": group.label || "Models" } });
+      const groupEl = this.list.createDiv({ attr: { role: "group", "aria-label": group.ariaLabel || group.label || "Models" } });
+      if (group.emphasized) groupEl.addClass("codriver-model-popover-emphasized");
       if (group.label) {
         groupEl.addClass("codriver-model-popover-provider");
         groupEl.createDiv({ cls: "codriver-model-popover-heading", text: group.label, attr: { "aria-hidden": "true" } });
@@ -112,7 +123,9 @@ class ModelPickerPopover {
       }
     }
     this.position();
-    if (this.element) activeOption?.scrollIntoView?.({ block: "nearest" });
+    if (!this.element) return;
+    if (scrollTop === undefined) activeOption?.scrollIntoView?.({ block: "nearest" });
+    else this.list.scrollTop = scrollTop;
   }
 
   handleKeydown(event) {
@@ -120,14 +133,14 @@ class ModelPickerPopover {
     if (event.key === "Escape") {
       event.preventDefault(); event.stopPropagation(); this.close(true); return;
     }
-    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.target !== this.search || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (!this.matches.length) return;
       const index = this.matches.findIndex((model) => model.value === this.activeValue);
       this.activeValue = this.matches[(index + (event.key === "ArrowDown" ? 1 : -1) + this.matches.length) % this.matches.length].value;
       this.renderOptions();
-    } else if (event.key === "Enter" && event.target === this.search) {
+    } else if (event.key === "Enter") {
       event.preventDefault();
       this.choose(this.matches.find((model) => model.value === this.activeValue));
     }
@@ -141,7 +154,7 @@ class ModelPickerPopover {
     let top = viewport?.offsetTop ?? 0;
     let width = viewport?.width ?? this.window.innerWidth;
     let height = viewport?.height ?? this.window.innerHeight;
-    if (this.host !== this.button.ownerDocument.body) {
+    if (!this.options.useViewportBounds && this.host !== this.button.ownerDocument.body) {
       const hostBounds = this.host.getBoundingClientRect();
       const right = Math.min(left + width, hostBounds.right);
       const bottom = Math.min(top + height, hostBounds.bottom);
@@ -157,11 +170,17 @@ class ModelPickerPopover {
     }
     const above = anchor.top - top - 16;
     const below = top + height - anchor.bottom - 16;
-    const upward = this.options.preferAbove ? above >= 120 || above >= below : below < 120 && above > below;
+    const minimumHeight = this.options.renderFooter ? 144 : 80;
+    const preferredHeight = Math.max(this.options.useViewportBounds ? 160 : 120, minimumHeight);
+    const upward = this.options.preferAbove
+      ? above >= preferredHeight || above >= below
+      : below < preferredHeight && above > below;
     let availableHeight = Math.max(0, upward ? above : below);
-    const viewportFallback = this.mobile && (offscreen || availableHeight < 80);
+    const viewportFallback = this.options.useViewportBounds
+      ? offscreen || availableHeight < preferredHeight
+      : this.mobile && (offscreen || availableHeight < minimumHeight);
     if (viewportFallback) availableHeight = Math.max(0, height - 16);
-    if (availableHeight < 80) { this.close(); return; }
+    if (availableHeight < minimumHeight) { this.close(); return; }
     this.element.style.width = `${Math.min(320, Math.max(0, width - 16))}px`;
     this.element.style.maxHeight = `${Math.min(360, availableHeight)}px`;
     const bounds = this.element.getBoundingClientRect();
@@ -177,8 +196,9 @@ class ModelPickerPopover {
 
   choose(model) {
     if (!this.element || !model || model.disabled || !this.matches.includes(model)) return;
+    const state = this.options.reopenOnChoose ? { query: this.search.value, scrollTop: this.list.scrollTop } : undefined;
     this.close(true);
-    void this.options.onChoose(model.value);
+    void this.options.onChoose(model.value, state);
   }
 
   close(restoreFocus = false) {
@@ -188,7 +208,7 @@ class ModelPickerPopover {
     this.element = null;
     this.button.setAttribute("aria-expanded", "false");
     this.button.removeAttribute("aria-controls");
-    if (restoreFocus && this.button.isConnected) this.button.focus();
+    if (restoreFocus && this.button.isConnected) this.button.focus({ preventScroll: true });
     this.onClose();
   }
 }
@@ -197,21 +217,22 @@ function bindModelPicker(owner, button, options) {
   if (options.compact) button.addClass("codriver-model-picker-compact-trigger");
   button.setAttribute("aria-haspopup", "dialog");
   button.setAttribute("aria-expanded", "false");
-  const open = () => {
+  const open = (initialState) => {
     if (button.disabled) return;
     if (owner.modelPickerPopover?.button === button) { owner.modelPickerPopover.close(true); return; }
     owner.modelPickerPopover?.close();
-    const popover = new ModelPickerPopover(button, options, () => {
+    const popover = new ModelPickerPopover(button, { ...options, initialState }, () => {
       if (owner.modelPickerPopover === popover) owner.modelPickerPopover = null;
     });
     owner.modelPickerPopover = popover;
     popover.open();
   };
-  button.addEventListener("click", open);
+  button.addEventListener("click", () => open());
   button.addEventListener("keydown", (event) => {
     if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); open(); }
   });
+  return open;
 }
 
 module.exports = { ModelPickerPopover, bindModelPicker };

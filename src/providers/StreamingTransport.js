@@ -18,7 +18,7 @@ async function openStreamingResponse(request, options = {}) {
   });
 }
 
-async function consumeServerSentEvents(response, onEvent) {
+async function consumeServerSentEvents(response, onEvent, { maxEventCharacters = Infinity } = {}) {
   if (!response?.body || typeof response.body.getReader !== "function") {
     throw new Error("The provider returned a response without a readable event stream.");
   }
@@ -33,6 +33,8 @@ async function consumeServerSentEvents(response, onEvent) {
   let dataLines = [];
   let eventCount = 0;
   let firstLine = true;
+  let eventCharacters = 0;
+  let stopped = false;
 
   const dispatch = async () => {
     if (dataLines.length === 0) {
@@ -45,8 +47,9 @@ async function consumeServerSentEvents(response, onEvent) {
     };
     eventName = "";
     dataLines = [];
+    eventCharacters = 0;
     eventCount += 1;
-    await onEvent(event);
+    stopped = (await onEvent(event)) === false;
   };
 
   const processLine = async (line) => {
@@ -71,12 +74,14 @@ async function consumeServerSentEvents(response, onEvent) {
     if (field === "event") {
       eventName = fieldValue;
     } else if (field === "data") {
+      eventCharacters += fieldValue.length + 1;
+      if (eventCharacters > maxEventCharacters) throw new Error("The provider event exceeds the stream limit.");
       dataLines.push(fieldValue);
     }
   };
 
   const drainLines = async (final = false) => {
-    while (buffer.length > 0) {
+    while (!stopped && buffer.length > 0) {
       const boundary = findLineBoundary(buffer, final);
       if (!boundary) {
         break;
@@ -85,7 +90,7 @@ async function consumeServerSentEvents(response, onEvent) {
       buffer = buffer.slice(boundary.index + boundary.length);
       await processLine(line);
     }
-    if (final && buffer.length > 0) {
+    if (!stopped && final && buffer.length > 0) {
       const line = buffer;
       buffer = "";
       await processLine(line);
@@ -93,17 +98,20 @@ async function consumeServerSentEvents(response, onEvent) {
   };
 
   try {
-    while (true) {
+    while (!stopped) {
       const { done, value } = await reader.read();
       if (done) {
         break;
       }
       buffer += decoder.decode(value, { stream: true });
       await drainLines(false);
+      if (!stopped && buffer.length > maxEventCharacters) throw new Error("The provider event exceeds the stream limit.");
     }
-    buffer += decoder.decode();
-    await drainLines(true);
-    await dispatch();
+    if (!stopped) {
+      buffer += decoder.decode();
+      await drainLines(true);
+      if (!stopped) await dispatch();
+    }
   } finally {
     try {
       reader.releaseLock();

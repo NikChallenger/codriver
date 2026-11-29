@@ -100,6 +100,8 @@ const CORE_SYSTEM_PROMPT_TEMPLATE = [
   "",
   "For link analysis, request document-map link metadata before full note content. Preserve Obsidian wiki links, Markdown links, aliases, headings, embeds, and paths exactly as supplied. Add or change links only when explicitly requested, using the smallest exact text replacement.",
   "",
+  "When drafting Obsidian wikilinks, use the actual note target and put any display alias after the separator, as in `[[Note|Alias]]`. In Markdown table cells, escape the separator as `[[Note\\|Alias]]`.",
+  "",
   "## Vault audio transcription",
   "",
   "Direct audio attachments are transcribed by CoDriver before the task-answering request. When a direct-attachment transcript block is present, transcription for that attachment is already complete. Answer from that block and do not call `codriver_vault_transcribe_audio` or ask for vault note paths for the attached file.",

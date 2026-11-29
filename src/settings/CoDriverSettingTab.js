@@ -1,8 +1,10 @@
 const { McpCredentialError } = require("../mcp/McpCredentials");
-const { DirectApiAccess, normalizeDirectPluginApiSettings } = require("../vault/VaultReader");
+const { listDirectPluginIdentities, normalizeDirectPluginApiSettings } = require("../vault/VaultReader");
 const { McpOAuthError } = require("../mcp/McpOAuthProtocol");
 const { ProviderCredentialError } = require("./ProviderCredentials");
 const { renderSecretInput } = require("./SecretInput");
+const { ChatGptConnectionSettings, CHATGPT_CONNECTIONS_URL } = require("./ChatGptConnectionSettings");
+const { CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_PROVIDER_NAME } = require("../providers/chatgpt/ChatGptResponsesProvider");
 const { OPENAI_COMPATIBLE_PRESETS, getOpenAiCompatibleEndpointError, getOpenAiCompatiblePresetUpdate } = require("./defaults");
 const { McpCommandError, formatMcpCommand, parseMcpCommand } = require("./McpServerForm");
 const { Modal, Notice, Platform, PluginSettingTab, Setting, setIcon } = require("obsidian");
@@ -55,6 +57,18 @@ const PROVIDER_TYPE_OPTIONS = [
   { value: GEMINI_PROVIDER_TYPE, label: "Gemini" },
   { value: ANTHROPIC_PROVIDER_TYPE, label: "Anthropic" }
 ];
+
+const CHATGPT_PROVIDER_CHOICE = CHATGPT_PLAN_PROVIDER_ID;
+const PRIMARY_PROVIDER_CHOICES = [
+  { value: CHATGPT_PROVIDER_CHOICE, label: CHATGPT_PLAN_PROVIDER_NAME, model: `${CHATGPT_PLAN_PROVIDER_NAME} OpenAI` },
+  { value: ANTHROPIC_PROVIDER_TYPE, label: "Anthropic", model: "Anthropic Claude" },
+  { value: GEMINI_PROVIDER_TYPE, label: "Gemini", model: "Gemini Google" }
+];
+const COMPATIBLE_PROVIDER_CHOICES = OPENAI_COMPATIBLE_PRESETS.filter((preset) => preset.id !== "openai").map((preset) => ({
+  value: preset.id,
+  label: preset.id === "custom" ? "Custom OpenAI" : preset.name,
+  model: `${preset.id === "custom" ? "Custom OpenAI" : preset.name} ${preset.aliases}`
+}));
 
 const MCP_TOOL_LIMIT_FIELDS = [
   {
@@ -197,7 +211,7 @@ class CoDriverSettingTab extends PluginSettingTab {
     let review;
     try { review = this.plugin.prepareConnectionRemoval(kind, entry.id); }
     catch { new Notice("Unable to review this connection. Refresh Settings and retry."); return; }
-    const modal = new RemovalConfirmationModal(this.app, {
+    this.openRemovalConfirmation({
       kind,
       name: entry.name || entry.id,
       secretName: review.secretName,
@@ -212,8 +226,16 @@ class CoDriverSettingTab extends PluginSettingTab {
         this.display();
         return result;
       },
+      onClosed: () => this.plugin.forgetConnectionRemoval?.(review)
+    });
+  }
+
+  openRemovalConfirmation(options) {
+    if (this.removalConfirmationModal) return;
+    const modal = new RemovalConfirmationModal(this.app, {
+      ...options,
       onClosed: () => {
-        this.plugin.forgetConnectionRemoval?.(review);
+        options.onClosed?.();
         if (this.removalConfirmationModal === modal) this.removalConfirmationModal = null;
       }
     });
@@ -355,15 +377,28 @@ class CoDriverSettingTab extends PluginSettingTab {
 
   renderProviderSettings(containerEl) {
     const providerHeader = this.renderSettingsSectionHeader(containerEl, "LLM providers");
-    createIconButton(providerHeader, "plus", "Add model", () => {
+    const openProviderModal = () => {
       new ProviderSettingsModal(this.app, this.plugin, null, () => this.display()).open();
-    }, "codriver-section-add-button");
+    };
+    createIconButton(providerHeader, "plus", "Add model", openProviderModal, "codriver-section-add-button");
     const providers = containerEl.createDiv({ cls: "codriver-provider-list" });
+    const connection = this.plugin.getChatGptConnection?.();
+    const chatGpt = connection?.getView();
+    const account = chatGpt?.accounts.find((entry) => entry.id === chatGpt.accountId);
+    if (account) {
+      this.renderChatGptProviderRow(providers, connection, chatGpt, account);
+    }
+    if (this.chatGptRemovalNeedsRevocation) {
+      const status = providers.createDiv({ cls: "codriver-setting-status", attr: { role: "status" } });
+      status.createSpan({ text: "ChatGPT Subscription removed locally. ChatGPT access revocation could not be confirmed. " });
+      status.createEl("a", { text: "Manage connections in ChatGPT",
+        attr: { href: CHATGPT_CONNECTIONS_URL, target: "_blank", rel: "noopener noreferrer" } });
+    }
     for (const provider of this.plugin.settings.providers) {
       this.renderProviderCard(providers, provider);
     }
 
-    if (this.plugin.settings.providers.length === 0) {
+    if (!account && this.plugin.settings.providers.length === 0) {
       providers.createDiv({
         cls: "codriver-setting-status",
         text: "No provider instances are configured."
@@ -371,6 +406,53 @@ class CoDriverSettingTab extends PluginSettingTab {
     }
 
     this.renderAudioTranscriptionSettings(containerEl);
+  }
+
+  renderChatGptProviderRow(container, connection, view, account) {
+    const controller = this.plugin.chatController;
+    const preferred = controller?.getPreferredChatGptSelection();
+    const isDefault = preferred?.accountId === account.id;
+    const group = container.createDiv({ cls: "codriver-provider-group" });
+    const row = group.createDiv({ cls: "codriver-provider-row codriver-provider-row-subscription" });
+    row.toggleClass("is-selected", isDefault);
+    const status = account.status === "plan" ? "Connected" : account.status === "identity" ? "Plan usage off" :
+      account.status === "cleanup" ? "Cleanup required" : "Disconnected";
+    renderProviderRowIdentity(row, CHATGPT_PLAN_PROVIDER_NAME, status);
+
+    const actions = row.createDiv({ cls: "codriver-provider-row-actions" });
+    createIconButton(actions, "pencil", `Edit ${CHATGPT_PLAN_PROVIDER_NAME}`, () => {
+      new ProviderSettingsModal(this.app, this.plugin, null, () => this.display(), { editChatGpt: true }).open();
+    });
+    const accountIds = view.accounts.map((entry) => entry.id);
+    createIconButton(actions, "trash-2", `Remove ${CHATGPT_PLAN_PROVIDER_NAME}`, () => {
+      this.openRemovalConfirmation({
+        kind: "provider",
+        name: CHATGPT_PLAN_PROVIDER_NAME,
+        description: "This removes all saved ChatGPT accounts and model selections from CoDriver.",
+        onDelete: async (_removeSecret, signal) => {
+          const { revoked } = await connection.removeProvider(accountIds, signal);
+          if (accountIds.includes(controller?.getPreferredChatGptSelection()?.accountId)) {
+            const result = await controller.setDefaultChatGptSelection(null);
+            if (!result.ok) new Notice(result.message);
+          }
+          if (!revoked) this.chatGptRemovalNeedsRevocation = true;
+          this.display();
+        }
+      });
+    });
+    const model = view.model || (isDefault ? preferred?.model : "");
+    const selection = controller?.getAvailableChatGptSelection(model, account.id);
+    const defaultButton = createIconButton(actions, "star", `Set ${CHATGPT_PLAN_PROVIDER_NAME} as default`, async () => {
+      if (!selection) return;
+      const result = await controller.setDefaultChatGptSelection(selection);
+      if (!result.ok) new Notice(result.message);
+      this.display();
+    });
+    defaultButton.disabled = !selection;
+    defaultButton.toggleClass("is-active", isDefault);
+    defaultButton.setAttribute("aria-pressed", String(isDefault));
+    if (!selection) defaultButton.setAttribute("title", account.status === "plan"
+      ? "Choose an available ChatGPT model before setting a default." : "Connect ChatGPT before setting a default.");
   }
 
   renderMcpSettings(containerEl) {
@@ -453,41 +535,38 @@ class CoDriverSettingTab extends PluginSettingTab {
         list.createDiv({ text: "Plugin list unavailable." });
         return;
       }
-      const access = new DirectApiAccess(app);
       let plugins;
-      try { plugins = access.plugins(); } catch {
+      try { plugins = listDirectPluginIdentities(app); } catch {
         list.createDiv({ text: "Plugin list unavailable. Reopen Plugins to retry." });
         return;
       }
       if (!plugins.length) list.createDiv({ text: "No loaded plugins." });
-      for (const { id, instance } of plugins) {
+      for (const { id, instance, name, version } of plugins) {
         const row = list.createDiv({ cls: "codriver-mcp-tool-row" });
         const heading = row.createDiv({ cls: "codriver-mcp-tool-heading" });
-        heading.createSpan({ cls: "codriver-mcp-tool-name", text: String(instance.manifest?.name || id).slice(0, 160) });
-        const version = typeof instance.manifest?.version === "string" ? instance.manifest.version : "";
+        heading.createSpan({ cls: "codriver-mcp-tool-name", text: name.slice(0, 160) });
         heading.createSpan({ cls: "codriver-mcp-tool-protocol-name", text: version.slice(0, 80) });
-        const current = this.plugin.settings.directPluginApiSettings?.[id] ?? { enabled: true };
+        const current = this.plugin.settings.directPluginApiSettings?.[id];
+        const enabled = current?.enabled === true;
+        const auto = Boolean(version && current?.allowAutomaticExecution === true && current.autoVersion === version);
         const controls = row.createDiv({ cls: "codriver-mcp-tool-controls" });
         const active = toolEnabled && this.plugin.settings.enableDirectPluginApiAccess === true;
-        const inputs = {};
         for (const [key, caption] of [["enabled", "Enabled"], ["allowAutomaticExecution", "Auto"]]) {
           const label = controls.createEl("label", { cls: "codriver-mcp-tool-permission" });
           const input = label.createEl("input", { cls: "codriver-provider-visibility", attr: { type: "checkbox", "aria-label": `${caption} plugin ${id}` } });
-          inputs[key] = input;
-          input.checked = key === "enabled" ? current.enabled !== false : !!version && current.allowAutomaticExecution === true && current.autoVersion === version;
-          input.disabled = !active || (key === "allowAutomaticExecution" && (current.enabled === false || !version || version.length > 80));
+          input.checked = key === "enabled" ? enabled : auto;
+          input.disabled = !active || (key === "allowAutomaticExecution" && (!enabled || !version || version.length > 80));
           if (input.disabled) label.addClass("is-disabled");
           label.createSpan({ text: caption });
           input.addEventListener("change", async () => {
             // Bind the grant to the exact displayed, still-loaded plugin version.
-            const loaded = access.plugins().find((plugin) => plugin.id === id)?.instance;
-            if (loaded !== instance || loaded?.manifest?.version !== version) { refresh(); return; }
+            const loaded = listDirectPluginIdentities(app).find((plugin) => plugin.id === id);
+            if (loaded?.instance !== instance || loaded.version !== version) { refresh(); return; }
             const permissions = normalizeDirectPluginApiSettings(this.plugin.settings.directPluginApiSettings);
-            permissions[id] = {
-              enabled: inputs.enabled.checked,
-              allowAutomaticExecution: inputs.allowAutomaticExecution.checked,
-              autoVersion: version
-            };
+            const permission = permissions[id] ?? { enabled: false, allowAutomaticExecution: false, autoVersion: "" };
+            if (key === "allowAutomaticExecution" && (!permission.enabled || !version || version.length > 80)) { refresh(); return; }
+            permissions[id] = key === "enabled" ? { ...permission, enabled: input.checked } :
+              { ...permission, allowAutomaticExecution: input.checked, autoVersion: version };
             this.plugin.settings.directPluginApiSettings = normalizeDirectPluginApiSettings(permissions);
             await this.plugin.saveSettings();
             this.directApiPluginsOpen = true;
@@ -1082,7 +1161,7 @@ class CoDriverSettingTab extends PluginSettingTab {
     }
     select.disabled = !current.enabled && !this.pendingAudioTranscriptionEnable;
     bindModelPicker(this, select, {
-      label: "Select audio transcription model", groups, selectedValue, compact: true, preferAbove: true,
+      label: "Select audio transcription model", groups, selectedValue, compact: true, searchFirst: true, preferAbove: true,
       onChoose: async (value) => {
         const selection = decodeAudioTranscriptionSelection(value);
         if (!selection.providerId || !selection.modelId) {
@@ -1160,7 +1239,7 @@ class CoDriverSettingTab extends PluginSettingTab {
       groups.push({ label: "", models: [{ model: current.modelId, label: `Unavailable: ${current.providerId} / ${current.modelId}`, value: selectedValue, disabled: true }] });
     }
     bindModelPicker(this, select, {
-      label: "Select voice input provider and model", groups, selectedValue, compact: true, preferAbove: true,
+      label: "Select voice input provider and model", groups, selectedValue, compact: true, searchFirst: true, preferAbove: true,
       onChoose: async (value) => {
         const selection = decodeAudioTranscriptionSelection(value);
         if (!selection.providerId || !selection.modelId) return;
@@ -1250,7 +1329,9 @@ class CoDriverSettingTab extends PluginSettingTab {
     if (provider.enabled === false) {
       row.addClass("is-disabled");
     }
-    if (provider.id === this.plugin.settings.selectedProviderId) {
+    const isDefault = provider.id === this.plugin.settings.selectedProviderId &&
+      !this.plugin.chatController?.getPreferredChatGptSelection()?.accountId;
+    if (isDefault) {
       row.addClass("is-selected");
     }
 
@@ -1268,12 +1349,7 @@ class CoDriverSettingTab extends PluginSettingTab {
       this.display();
     });
 
-    const identity = row.createDiv({ cls: "codriver-provider-row-identity" });
-    identity.createSpan({ cls: "codriver-provider-row-name", text: provider.name });
-    identity.createSpan({
-      cls: "codriver-provider-row-model",
-      text: provider.model || getProviderTypeLabel(provider.type)
-    });
+    renderProviderRowIdentity(row, provider.name, provider.model || getProviderTypeLabel(provider.type));
 
     const actions = row.createDiv({ cls: "codriver-provider-row-actions" });
     createIconButton(actions, "pencil", "Edit model", () => {
@@ -1283,10 +1359,11 @@ class CoDriverSettingTab extends PluginSettingTab {
       this.confirmRemoval("provider", provider, (id, options) => this.plugin.removeProvider(id, options));
     });
     const defaultButton = createIconButton(actions, "star", "Set as default", async () => {
-      await this.plugin.selectProvider(provider.id);
+      const result = await this.plugin.selectProvider(provider.id);
+      if (result?.ok === false) new Notice(result.message);
       this.display();
     });
-    if (provider.id === this.plugin.settings.selectedProviderId) {
+    if (isDefault) {
       defaultButton.addClass("is-active");
     }
 
@@ -2062,10 +2139,12 @@ class DiagnosticLogShareModal extends Modal {
 }
 
 class ProviderSettingsModal extends Modal {
-  constructor(app, plugin, provider, onSaved) {
+  constructor(app, plugin, provider, onSaved, options = {}) {
     super(app);
     this.plugin = plugin;
     this.provider = provider ? copyProvider(provider) : null;
+    this.providerChoice = provider ? null : CHATGPT_PROVIDER_CHOICE;
+    this.editChatGpt = options.editChatGpt === true;
     this.draft = provider ? copyProvider(provider) : this.plugin.createProviderDraft(OPENAI_PROVIDER_TYPE);
     if (!provider && this.draft.type === OPENAI_PROVIDER_TYPE) this.draft.endpoint = "";
     this.providerPresetId = "custom";
@@ -2094,6 +2173,7 @@ class ProviderSettingsModal extends Modal {
 
   onClose() {
     this.modelPickerPopover?.close();
+    this.chatGptSettings?.dispose();
     this.clearCredential();
     if (!this.keepPreparedChange) this.plugin.discardProviderCredentialDraft?.(this.saveCredentialDraft);
     if (this.saveCredentialDraft) this.saveCredentialDraft.credentialInput = "";
@@ -2103,6 +2183,7 @@ class ProviderSettingsModal extends Modal {
     this.provider = null;
     this.draft = null;
     this.contentEl.empty();
+    if (this.chatGptSettings?.changed && !this.saving) this.onSaved?.();
   }
 
   clearCredential() {
@@ -2165,24 +2246,19 @@ class ProviderSettingsModal extends Modal {
     this.providerPresetButton = null;
     contentEl.toggleClass("codriver-openai-provider-modal", this.draft.type === OPENAI_PROVIDER_TYPE);
     const header = contentEl.createDiv({ cls: "codriver-provider-modal-header" });
-    header.createEl("h2", { text: this.provider ? "Edit model" : "Add model" });
+    header.createEl("h2", { text: this.editChatGpt ? CHATGPT_PLAN_PROVIDER_NAME : this.provider ? "Edit model" : "Add model" });
+    if (this.providerChoice === CHATGPT_PROVIDER_CHOICE) {
+      this.chatGptSettings ??= new ChatGptConnectionSettings(this, this.plugin.getChatGptConnection?.());
+      const close = new Setting(header).addButton((button) => button.setButtonText("Close").onClick(() => this.close()));
+      close.settingEl.removeClass("setting-item");
+      close.settingEl.addClass("codriver-provider-modal-header-actions");
+      if (!this.editChatGpt) this.renderProviderChoice(contentEl);
+      this.chatGptSettings.render(contentEl);
+      return;
+    }
     this.renderActions(header, true);
 
-    new Setting(contentEl)
-      .setName("Provider type")
-      .addDropdown((dropdown) => {
-        for (const option of PROVIDER_TYPE_OPTIONS) {
-          dropdown.addOption(option.value, option.label);
-        }
-
-        dropdown
-          .setValue(this.draft.type)
-          .onChange((value) => {
-            this.changeProviderType(value);
-          });
-      });
-
-    if (this.draft.type === OPENAI_PROVIDER_TYPE) this.renderProviderPreset(contentEl);
+    if (!this.provider) this.renderProviderChoice(contentEl);
 
     new Setting(contentEl)
       .setName("Name")
@@ -2204,7 +2280,9 @@ class ProviderSettingsModal extends Modal {
           .setValue(this.draft.endpoint ?? "")
           .onChange((value) => {
             if (this.draft.type === OPENAI_PROVIDER_TYPE && this.providerPresetId !== "custom") return;
-            this.draft.endpoint = value.trim();
+            const endpoint = value.trim();
+            if (endpoint !== this.draft.endpoint) delete this.draft.modelReasoningEfforts;
+            this.draft.endpoint = endpoint;
           });
       });
     endpointSetting.settingEl.classList.add("codriver-provider-endpoint-setting");
@@ -2283,6 +2361,7 @@ class ProviderSettingsModal extends Modal {
           this.modelCatalogUnavailable = !result.ok || !result.models?.length;
           if (result.ok) {
             this.draft.models = result.models;
+            this.draft.modelReasoningEfforts = result.modelReasoningEfforts;
             if (this.manualModelEntered && this.draft.model.trim()) {
               this.draft.models = this.getDraftModels();
             }
@@ -2309,7 +2388,7 @@ class ProviderSettingsModal extends Modal {
     });
     modelButton.disabled = models.length === 0;
     const pickerOptions = {
-      label: "Select default model", selectedValue, compact: true,
+      label: "Select default model", selectedValue, compact: true, searchFirst: true,
       groups: [{ label: "", models: models.map((model) => ({ model, label: model, value: model })) }],
       onChoose: (value) => {
         this.draft.model = value;
@@ -2387,7 +2466,7 @@ class ProviderSettingsModal extends Modal {
   }
 
   async saveDraft() {
-    if (this.saving || this.testing) return;
+    if (this.saving || this.testing || this.providerChoice === CHATGPT_PROVIDER_CHOICE) return;
     if (!this.validateProviderEndpoint()) return;
     if (this.draft.type === OPENAI_PROVIDER_TYPE && this.manualModelEntered) this.draft.models = this.getDraftModels();
     this.saving = true;
@@ -2414,57 +2493,68 @@ class ProviderSettingsModal extends Modal {
     }
   }
 
-  changeProviderType(type) {
-    if (this.saving || this.testing) return;
+  changeProviderType(type, render = true) {
     this.clearCredential();
     this.plugin.discardProviderCredentialDraft?.(this.saveCredentialDraft);
     this.credentialError = "";
     this.saveCredentialDraft = null;
     this.otherKeysPending = false;
-    const next = this.plugin.createProviderDraft(type);
-    if (type === OPENAI_PROVIDER_TYPE) next.endpoint = "";
+    this.draft = this.plugin.createProviderDraft(type);
+    if (type === OPENAI_PROVIDER_TYPE) this.draft.endpoint = "";
     this.providerPresetId = "custom";
     this.manualModelEntered = false;
     this.modelCatalogUnavailable = false;
-    const existingId = this.provider?.id;
-    this.draft = {
-      ...next,
-      id: existingId ?? next.id
-    };
-    this.credentialAction = this.provider ? "clear" : "keep";
-    this.render();
+    if (render) this.render();
   }
 
-  renderProviderPreset(contentEl) {
-    const setting = new Setting(contentEl).setName("Preset");
-    setting.settingEl.classList.add("codriver-provider-preset-setting");
-    const selected = OPENAI_COMPATIBLE_PRESETS.find((preset) => preset.id === this.providerPresetId)
-      || OPENAI_COMPATIBLE_PRESETS[0];
+  renderProviderChoice(contentEl) {
+    const setting = new Setting(contentEl).setName("Provider");
+    setting.settingEl.addClass("codriver-provider-preset-setting");
+    const current = [...PRIMARY_PROVIDER_CHOICES, ...COMPATIBLE_PROVIDER_CHOICES].find((entry) => entry.value === this.providerChoice);
     const button = setting.controlEl.createEl("button", {
       cls: "codriver-model-select-trigger",
-      text: selected.name,
-      attr: { type: "button", "aria-label": "Select provider preset", title: selected.name }
+      text: current?.label ?? "Select provider",
+      attr: { type: "button", "aria-label": "Select provider" }
     });
+    button.disabled = Boolean(this.chatGptSettings?.operation || this.saving || this.testing);
     this.providerPresetButton = button;
     bindModelPicker(this, button, {
-      label: "Select provider preset", listLabel: "Provider presets", searchLabel: "Search provider presets",
-      searchFirst: true,
-      searchPlaceholder: "Search providers...", emptyText: "No matching providers", selectedValue: selected.id,
-      groups: [{ label: "", models: OPENAI_COMPATIBLE_PRESETS.map((preset) => ({
-        model: `${preset.name} ${preset.aliases}`, label: preset.name, value: preset.id
-      })) }],
-      onChoose: (id) => this.applyProviderPreset(id)
+      label: "Select provider", listLabel: "Providers", searchLabel: "Search providers", compact: true,
+      useViewportBounds: true,
+      searchPlaceholder: "Search providers", emptyText: "No matching providers", selectedValue: this.providerChoice,
+      groups: [
+        { label: "", ariaLabel: "Primary providers", emphasized: true, models: PRIMARY_PROVIDER_CHOICES },
+        { label: "", ariaLabel: "OpenAI-compatible providers", models: COMPATIBLE_PROVIDER_CHOICES }
+      ],
+      onChoose: (value) => this.applyProviderChoice(value)
     });
+  }
+
+  applyProviderChoice(value) {
+    if (!this.draft || this.provider || this.saving || this.testing || this.chatGptSettings?.operation || value === this.providerChoice) return;
+    const primary = PRIMARY_PROVIDER_CHOICES.some((entry) => entry.value === value);
+    if (!primary && !COMPATIBLE_PROVIDER_CHOICES.some((entry) => entry.value === value)) return;
+    const previous = this.providerChoice;
+    if (this.chatGptSettings) this.chatGptSettings.notice = null;
+    this.providerChoice = value;
+    if (primary) {
+      this.changeProviderType(value === CHATGPT_PROVIDER_CHOICE ? OPENAI_PROVIDER_TYPE : value);
+      this.providerPresetButton?.focus();
+      return;
+    }
+    if (previous === CHATGPT_PROVIDER_CHOICE || this.draft.type !== OPENAI_PROVIDER_TYPE) this.changeProviderType(OPENAI_PROVIDER_TYPE, false);
+    this.applyProviderPreset(value);
   }
 
   applyProviderPreset(id) {
-    if (!this.draft || this.draft.type !== OPENAI_PROVIDER_TYPE || this.saving || this.testing) return;
+    if (this.provider || !this.draft || this.draft.type !== OPENAI_PROVIDER_TYPE || this.saving || this.testing) return;
     const proposal = getOpenAiCompatiblePresetUpdate(this.draft, id);
     if (!proposal) return;
     const hadValues = Boolean(this.credentialInput || this.draft.apiKeySecretName || this.draft.model
       || this.draft.models?.length || this.draft.temperature || this.draft.topP || this.draft.topK
       || this.draft.reasoningEffort || this.draft.enableCors);
     if (proposal.endpointChanged) {
+      delete this.draft.modelReasoningEfforts;
       this.plugin.discardProviderCredentialDraft?.(this.saveCredentialDraft);
       if (this.saveCredentialDraft) this.saveCredentialDraft.credentialInput = "";
       this.saveCredentialDraft = null;
@@ -2585,18 +2675,6 @@ class ProviderSettingsModal extends Modal {
         min: 0
       });
 
-      renderOptionalDropdown(contentEl, this.draft, {
-        key: "thinkingLevel",
-        name: "Thinking level",
-        desc: "Gemini 3 reasoning depth. Empty sends no thinking level.",
-        options: [
-          { value: "MINIMAL", label: "Minimal" },
-          { value: "LOW", label: "Low" },
-          { value: "MEDIUM", label: "Medium" },
-          { value: "HIGH", label: "High" }
-        ]
-      });
-
       new Setting(contentEl)
         .setName("Tool mode")
         .addDropdown((dropdown) => {
@@ -2613,8 +2691,6 @@ class ProviderSettingsModal extends Modal {
         text: "Gemma models cannot combine Google Search and custom tools. Choose one mode."
       });
 
-    } else {
-      renderReasoningSetting(contentEl, this.draft);
     }
   }
 }
@@ -3138,42 +3214,6 @@ function renderRequiredInteger(container, draft, options) {
   setting.settingEl.classList.add("codriver-provider-parameter-setting");
 }
 
-function renderOptionalDropdown(container, draft, options) {
-  new Setting(container)
-    .setName(options.name)
-    .setDesc(options.desc)
-    .addDropdown((dropdown) => {
-      dropdown.addOption("", "Provider default");
-      for (const option of options.options) {
-        dropdown.addOption(option.value, option.label);
-      }
-
-      dropdown
-        .setValue(draft[options.key] ?? "")
-        .onChange((value) => {
-          draft[options.key] = value;
-        });
-    });
-}
-
-function renderReasoningSetting(container, draft) {
-  new Setting(container)
-    .setName("Reasoning")
-    .setDesc("Should a model reason before answering.")
-    .addDropdown((dropdown) => {
-      dropdown.addOption("", "Provider default");
-      dropdown.addOption("minimal", "Minimal");
-      dropdown.addOption("low", "Low");
-      dropdown.addOption("medium", "Medium");
-      dropdown.addOption("high", "High");
-      dropdown
-        .setValue(draft.reasoningEffort ?? "")
-        .onChange((value) => {
-          draft.reasoningEffort = value;
-        });
-    });
-}
-
 function formatParameterNumber(value) {
   const number = Number(value);
   if (!Number.isFinite(number)) {
@@ -3181,6 +3221,12 @@ function formatParameterNumber(value) {
   }
 
   return number.toFixed(2).replace(/\.?0+$/, "");
+}
+
+function renderProviderRowIdentity(row, name, detail) {
+  const identity = row.createDiv({ cls: "codriver-provider-row-identity" });
+  identity.createSpan({ cls: "codriver-provider-row-name", text: name, attr: { title: name } });
+  identity.createSpan({ cls: "codriver-provider-row-model", text: detail, attr: { title: detail } });
 }
 
 function createIconButton(container, icon, label, onClick, extraClass = "") {

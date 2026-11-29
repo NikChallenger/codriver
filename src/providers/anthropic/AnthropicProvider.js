@@ -1,9 +1,27 @@
 const {
   ANTHROPIC_PROVIDER_TYPE,
+  DEFAULT_ANTHROPIC_BASE_ENDPOINT,
   DEFAULT_ANTHROPIC_API_VERSION,
   DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS
 } = require("../../constants");
 const { AnthropicClient } = require("./AnthropicClient");
+
+const EFFORT = Object.freeze(["low", "medium", "high"]);
+const MAX_EFFORT = Object.freeze([...EFFORT, "max"]);
+const EXTENDED_EFFORT = Object.freeze([...EFFORT, "xhigh", "max"]);
+const OFFICIAL_EFFORT = new Map([
+  ["claude-opus-4-5", EFFORT],
+  ["claude-opus-4-5-20251101", EFFORT],
+  ["claude-opus-4-6", MAX_EFFORT],
+  ["claude-sonnet-4-6", MAX_EFFORT],
+  ["claude-opus-4-7", EXTENDED_EFFORT],
+  ["claude-opus-4-8", EXTENDED_EFFORT],
+  ["claude-opus-5", EXTENDED_EFFORT],
+  ["claude-sonnet-5", EXTENDED_EFFORT],
+  ["claude-opus-5-5", EXTENDED_EFFORT],
+  ["claude-sonnet-5-5", EXTENDED_EFFORT],
+  ["claude-haiku-5-5", EXTENDED_EFFORT]
+]);
 
 class AnthropicProvider {
   constructor(settings, options = {}) {
@@ -46,8 +64,16 @@ class AnthropicProvider {
     return this.secretStorage.getSecret(this.apiKeySecretName) ?? "";
   }
 
+  getReasoningEffortOptions(model) {
+    return this.client.baseUrl === DEFAULT_ANTHROPIC_BASE_ENDPOINT ? OFFICIAL_EFFORT.get(model) ?? [] : [];
+  }
+
   async sendMessage(request) {
+    if (request.reasoningEffort && !this.getReasoningEffortOptions(request.model).includes(request.reasoningEffort)) {
+      throw new Error("The selected reasoning effort is unavailable for this Anthropic model.");
+    }
     return this.client.createMessage(request.model, request.messages, request.signal, {
+      reasoningEffort: request.reasoningEffort,
       nativeTools: request.nativeTools,
       providerContext: request.providerContext,
       continuationMessages: request.continuationMessages,

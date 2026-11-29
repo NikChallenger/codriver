@@ -1,4 +1,5 @@
 const { Component, Notice, SuggestModal, setIcon } = require("obsidian");
+const { CHATGPT_PLAN_PROVIDER_NAME } = require("../providers/chatgpt/ChatGptResponsesProvider");
 const {
   createChatTimelineRenderer,
   decodeModelOptionValue,
@@ -215,12 +216,12 @@ class CommandActionModal {
   }
 
   onClose() {
-    this.chatController.directApiAccess?.dispose();
     this.captureDraftText();
     this.chatController.setStateChangeHandler(null);
-    if (this.instant && this.chatController.isSending()) {
+    if ((this.instant || this.chatController.getChatGptPlanState?.()) && this.chatController.isSending()) {
       this.chatController.cancelActiveRequest();
     }
+    this.chatController.directApiAccess?.dispose();
     this.finishPointerInteraction();
     disposeChatTimelineRenderer(this.timelineRenderer);
     this.lifecycle.unload();
@@ -295,6 +296,7 @@ class CommandActionModal {
     this.captureDraftText();
     const timelineScrollState = this.timelineRenderer.captureTimelineScrollState();
     const root = this.contentEl;
+    const proposalRenderState = this.timelineRenderer.captureProposalRenderState(root);
     this.timelineRenderer.clearReasoningScrollFrames();
     this.timelineRenderer.messageRenderState.clear();
     root.empty();
@@ -302,6 +304,8 @@ class CommandActionModal {
     root.addClass("codriver-command-chat-surface");
 
     this.renderHeader(root);
+    const planProblem = this.chatController.getChatGptPlanState?.()?.problem;
+    if (planProblem) root.createDiv({ cls: "codriver-chat-plan-status", text: planProblem, attr: { role: "status" } });
     const timeline = this.timelineRenderer.renderTimeline(root);
     if (this.chatController.getTimelineItems().length === 0) {
       timeline.createDiv({
@@ -312,6 +316,7 @@ class CommandActionModal {
       });
     }
     if (!this.instant) this.renderComposer(root);
+    this.timelineRenderer.restoreProposalRenderState(timeline, proposalRenderState);
     this.timelineRenderer.restoreTimelineScrollState(timeline, timelineScrollState);
   }
 
@@ -404,6 +409,10 @@ class CommandActionModal {
       attr: { "aria-label": "Select model" }
     });
     const choices = this.chatController.getModelChoices();
+    const plan = this.chatController.getChatGptPlanState?.();
+    const selectedValue = encodeModelOptionValue(
+      this.chatController.getSelectedProviderId(), this.chatController.getSelectedModelId(), plan?.accountId
+    );
     if (choices.length === 0) {
       select.createEl("option", { text: "No visible models", value: "" });
     } else {
@@ -411,28 +420,40 @@ class CommandActionModal {
         const group = select.createEl("optgroup", { attr: { label: provider.providerName } });
         for (const model of provider.models) {
           group.createEl("option", {
-            text: model,
-            value: encodeModelOptionValue(provider.providerId, model)
+            text: provider.modelLabels?.[model] || model,
+            value: encodeModelOptionValue(provider.providerId, model, provider.accountId)
           });
         }
       }
     }
-    select.value = encodeModelOptionValue(
-      this.chatController.getSelectedProviderId(),
-      this.chatController.getSelectedModelId()
-    );
-    select.addEventListener("change", () => {
+    select.value = selectedValue;
+    if (plan && select.value !== selectedValue) {
+      select.createEl("option", { text: `${plan.modelLabel} (${CHATGPT_PLAN_PROVIDER_NAME})`, value: selectedValue }).disabled = true;
+      select.value = selectedValue;
+    }
+    select.disabled = this.chatController.isSending();
+    select.addEventListener("change", async () => {
       this.captureDraftText();
       const selection = decodeModelOptionValue(select.value);
-      void this.chatController.selectModel(selection.modelId, selection.providerId);
+      if (!selection.modelId) return;
+      const result = await this.chatController.selectModel(selection.modelId, selection.providerId, selection.accountId);
+      if (result?.ok === false) new Notice(result.message);
+      if (!this.contentEl) return;
       this.render();
     });
     const icon = picker.createDiv({ cls: "codriver-model-picker-button" });
     setIcon(icon, "bot");
     picker.createDiv({
       cls: "codriver-selected-model-name",
-      text: this.chatController.getSelectedModelId() || "No model"
+      text: this.chatController.getSelectedModelLabel?.() || this.chatController.getSelectedModelId() || "No model"
     });
+    if (this.chatController.getChatGptModelCatalogAction?.() === "retry") {
+      const retry = picker.createEl("button", { text: "Load ChatGPT models", attr: { type: "button" } });
+      retry.addEventListener("click", async () => {
+        try { await this.chatController.reloadChatGptModelChoices(); }
+        catch (error) { new Notice(error instanceof Error ? error.message : "Unable to load ChatGPT models."); }
+      });
+    }
   }
 
   canSubmitDraft() {
