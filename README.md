@@ -9,21 +9,31 @@ CoDriver puts your preferred language models in the right sidebar. Create, impro
 - Create notes, append content, update text and properties, move files, and send notes to trash.
 - Review note patches as a unified diff or side-by-side comparison, then accept, reject, or roll back an applied patch.
 - Create and edit Canvas diagrams through reviewed text changes with mandatory JSON Canvas validation.
-- Connect OpenAI-compatible providers, Gemini, or Anthropic and switch models from the chat composer.
+- Use your ChatGPT subscription, or connect an OpenAI-compatible provider, Gemini, or Anthropic. Switch models from the chat composer.
 - Connect external MCP tools and add skills to extend the assistant with reusable instructions and access to your workflows.
 - See every vault tool call and control automatic execution per tool.
 - Works on desktop and mobile; desktop-only features are marked below.
 
 ## Add your first provider
 
-1. Open **Settings -> CoDriver Settings -> Providers**.
-2. Click **Add model** under **LLM providers**.
-3. Choose the **Provider type**. For OpenAI-compatible services, search **Preset** by provider or brand name. Selecting a preset fills its endpoint immediately and makes **Endpoint** read-only. Choose **Custom** to enter an endpoint; it starts empty. For Alibaba Cloud, choose Custom and enter your regional workspace base URL from its console.
-4. Enter the **API key** directly. The field starts masked; use the eye button to show or hide it. Keys stay in Obsidian secret storage. Model loading uses the current input without saving it.
-5. Click **Load models** for OpenAI-compatible services, or **Test connection** for Gemini and Anthropic, to load available models.
-6. Choose the **Default model**, then click **Save**. The optional **Model ID** field is shown for Custom, Together AI, Fireworks AI, DeepInfra, Z.ai, NVIDIA and Alibaba presets, whose catalog support is unknown or differs from the standard model-list API. It also appears after a failed or empty **Load models** result. Endpoint edits do not affect its visibility. Manual entry does not confirm chat compatibility. Saved profiles reopen under Custom with their values preserved and an editable endpoint.
+Open **Settings > CoDriver Settings > Providers** and click **Add model** under **LLM providers**.
 
-Presets include OpenAI, OpenRouter, DeepSeek, Groq, Mistral, Together AI, Ollama, LM Studio, xAI/Grok, Moonshot AI/Kimi, Z.ai/GLM, Alibaba Cloud/Qwen, Fireworks AI, DeepInfra, Hugging Face Inference Providers, NVIDIA API Catalog and SiliconFlow. Model capabilities and optional parameter support depend on the selected model.
+### Use your ChatGPT subscription
+
+Choose **ChatGPT Subscription** and click **Sign in with ChatGPT**. Finish signing in in your browser and allow CoDriver to use your plan. Then choose a model, start a new chat, and select that model in the sidebar.
+
+This option requires an eligible plan, Obsidian Desktop 1.11.5 or later, and protected secret storage. Requests count toward your ChatGPT plan's usage limits. To switch between a subscription and an API-key provider, start a new chat.
+
+Want to ask about a recent release or check current documentation? Turn on **Internet access** in the ChatGPT account settings. It starts off for each account. If an answer cites web pages, open **Sources** to see them.
+
+### Connect with an API key
+
+1. Pick **Gemini**, **Anthropic**, or an OpenAI-compatible preset. Choose **Custom OpenAI** to use an OpenAI API key or enter your own endpoint. For Alibaba Cloud, enter the regional workspace URL from its console.
+2. Enter the API key if the provider requires one. CoDriver saves keys in Obsidian secret storage.
+3. Click **Load models** for an OpenAI-compatible provider or **Test connection** for Gemini or Anthropic. Choose a default model and save.
+
+Presets fill in the endpoint for you. If your model is missing and **Model ID** is available, enter it yourself and send a test message to check that it works. Saved OpenAI-compatible profiles reopen with an editable endpoint.
+
 For Gemini, choose Google Search or Custom tools mode. Google Search mode does not expose MCP tools to the model.
 
 ## Features
@@ -32,9 +42,9 @@ For Gemini, choose Google Search or Custom tools mode. Google Search mode does n
 
 Search, read, create, and organize notes with built-in vault tools. Review text and property patches in a unified diff or side-by-side comparison. Writes require your approval unless you enable **Auto** for that exact tool.
 
-![CoDriver note patch review with a unified diff and rollback](docs/assets/note_edit.png)
+![CoDriver's chat sidebar with web searches, vault tool calls, and an applied note patch](docs/assets/chat-sidebar.png)
 
-*An applied note patch with **Roll back** available. Rollback requires the live review state and is blocked if the note has changed again.*
+*Web searches, vault tool calls, and a note patch in the same conversation. You can roll back an applied patch while its review is still active and the note has stayed unchanged.*
 
 ### Support for external MCP tools
 
@@ -54,7 +64,7 @@ Commands are prompt templates: `{}` inserts your input, and `{activeNote}` inser
 
 ### Work with attachments and audio
 
-Add files with the picker or drag and drop them into the chat input. Supported types include text and code files (such as Markdown, TXT, CSV, JSON, and YAML), DOCX, images (PNG, JPEG, GIF, WebP, BMP, and SVG), and PDF. PDF text is extracted using [unpdf](https://github.com/unjs/unpdf). Image support also depends on the selected model.
+Use **Add context > File** or drop a file into the composer, including when you use ChatGPT Subscription. After you send the message, its filenames appear underneath it. Supported types include text and code files (such as Markdown, TXT, CSV, JSON, and YAML), DOCX, images (PNG, JPEG, GIF, WebP, BMP, and SVG), and PDF. PDF text is extracted using [unpdf](https://github.com/unjs/unpdf). Image support also depends on the selected model.
 On desktop, transcribe audio files in `.m4a`, `.mp3`, `.wav`, `.webm`, `.ogg`, and `.flac` formats using the configured audio-transcription provider and model.
 
 **Voice input** is desktop-only and has its own provider/model selection, independent of audio-file transcription. Record, stop, review the transcribed text, and send it when ready.
@@ -63,10 +73,13 @@ On desktop, transcribe audio files in `.m4a`, `.mp3`, `.wav`, `.webm`, `.ogg`, a
 
 Include the current Markdown or Canvas path without automatically sending its contents. Disable automatic selection in Settings or choose a path manually through **Add context -> Active note**.
 
-### Canvas
+### Canvas and Bases
 
-A built-in skill helps the model generate Canvas JSON. CoDriver's built-in tools validate its structure and references before saving, rejecting invalid JSON even without the skill.
-Edit the built-in Canvas skill in Settings to describe extensions from plugins such as Advanced Canvas or adapt the instructions to your model. CoDriver's validation still applies; skill edits do not enable unsupported Canvas structures.
+Ask `obsidian-canvas` to lay out a diagram or revise an existing board. You can review the proposed patch before applying it. CoDriver checks the Canvas structure and file references before saving.
+
+Use `obsidian-bases` to draft YAML for a Base, write a filter or formula, or review a configuration you paste into chat. Try the draft in Obsidian's Bases plugin and save it there.
+
+Both skills are listed under **Settings > CoDriver Settings > Skills & Commands**. You can edit your local copy or restore the default instructions there.
 
 ## Safety and privacy
 
@@ -103,7 +116,8 @@ To update CoDriver, download the latest versions of the same three files, replac
 ## Requirements
 
 - Obsidian `1.5.0` or newer.
-- API access to an OpenAI-compatible provider or local server, Gemini, or Anthropic, with an API key where required. CoDriver connects through provider APIs, not installed coding-agent harnesses or CLI sessions.
+- For ChatGPT Subscription, use an eligible plan and Obsidian Desktop `1.11.5` or newer with protected secret storage.
+- For other connections, use an OpenAI-compatible provider or local server, Gemini, or Anthropic, with an API key where required.
 - Desktop Obsidian with Node subprocess support for stdio MCP servers.
 
 CoDriver works inside Obsidian. It is not a background automation agent or a CLI coding tool.

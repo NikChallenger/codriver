@@ -28,6 +28,7 @@ class McpStdioClient {
     this.stderrTail = "";
     this.serverSummary = createServerSummary(server);
     this.diagnostics = options.diagnostics ?? null;
+    this.canDispatchTool = options.canDispatchTool;
     this.onToolDispatch = options.onToolDispatch;
     this.requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
       ? Math.max(1, Math.trunc(options.requestTimeoutMs))
@@ -217,6 +218,7 @@ class McpStdioClient {
     }
 
     if (payload.method === "tools/call") {
+      if (this.canDispatchTool && !this.canDispatchTool()) throw new Error("MCP tool call cancelled before dispatch.");
       try { this.onToolDispatch?.(); } catch { /* Diagnostics are best effort. */ }
     }
     child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8");

@@ -147,6 +147,9 @@ class AnthropicClient {
     if (mapped.system.length > 0) {
       body.system = mapped.system;
     }
+    if (options.reasoningEffort) {
+      body.output_config = { effort: options.reasoningEffort };
+    }
     if (nativeTools.length > 0) {
       body.tools = createAnthropicToolDeclarations(nativeTools);
       body.tool_choice = { type: suppressNativeToolCalls ? "none" : "auto" };

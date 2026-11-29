@@ -3,6 +3,8 @@ const { SessionHistoryPopover } = require("./SessionHistoryPopover");
 const { bindModelPicker } = require("./ModelPickerPopover");
 const { SessionLoadModal } = require("./SessionLoadModal");
 const { VIEW_TYPE_CODRIVER } = require("../constants");
+const { CHATGPT_PLAN_PROVIDER_ID, CHATGPT_USAGE_URL } = require("../providers/chatgpt/ChatGptResponsesProvider");
+const { updateWebSearchActivity, renderWebSearchCitations } = require("./WebSearchSources");
 const { formatBytes } = require("../attachments/AttachmentExtractor");
 const { canvasDocumentsEqual } = require("../vault/CanvasDocument");
 const {
@@ -16,6 +18,7 @@ const {
   CODRIVER_VAULT_CREATE_NOTE_TOOL_NAME,
   CODRIVER_VAULT_DELETE_NOTE_TOOL_NAME,
   CODRIVER_VAULT_MOVE_FILE_TOOL_NAME,
+  CODRIVER_VAULT_PATCH_NOTE_TOOL_NAME,
   CODRIVER_VAULT_TRANSCRIBE_AUDIO_TOOL_NAME,
   CODRIVER_VAULT_SERVER_ID
 } = require("../mcp/CodriverVaultMcpServer");
@@ -24,7 +27,10 @@ const TIMELINE_BOTTOM_STICKY_THRESHOLD_PX = 48;
 const REASONING_BOTTOM_STICKY_THRESHOLD_PX = 2;
 const THINKING_SHIMMER_DURATION_MS = 1800;
 const THINKING_SHIMMER_PROBE_DELAY_MS = 320;
+const MCP_ARGUMENT_PREVIEW_LIMIT = 96;
+const PROPOSAL_COLLAPSE_MS = 180;
 let skillSuggestionListSequence = 0;
+let toolDetailsSequence = 0;
 
 function findCommandTokenRange(value, commandName) {
   const escapedName = String(commandName ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -60,18 +66,23 @@ function initializeChatSurface(surface, chatController, diagnostics = null) {
   surface.mcpServerPickerOpen = false;
   surface.requestInfoOpen = false;
   surface.collapsedMcpToolCallIds = new Set();
-  surface.autoCollapsingMcpToolCallIds = new Set();
   surface.expandedMcpToolCallIds = new Set();
-  surface.mcpToolCallCollapseTimers = new Map();
+  surface.expandedMcpArgumentIds = new Set();
   surface.proposalDiffModes = new Map();
+  surface.expandedProposals = new Set();
+  surface.proposalResolutions = new Map();
+  surface.proposalRollbacks = new Set();
   surface.proposalNoteContentCache = new Map();
   surface.internalLinkNavigationBindings = new WeakMap();
+  surface.codeBlockCopyBindings = new WeakSet();
   surface.reasoningDisclosureState = new Map();
   surface.reasoningFinalCollapseApplied = new Set();
   surface.reasoningScrollState = new Map();
   surface.reasoningScrollFrameIds = new Map();
   surface.reasoningScrollTargets = new Map();
   surface.messageRenderState = new Map();
+  surface.activityProgress = new Map();
+  surface.expandedCommentaryTurns = new Set();
   surface.pendingRenderPromise = null;
   surface.pendingFullRender = false;
   surface.pendingProviderProgressMessageIds = new Set();
@@ -133,18 +144,23 @@ class ChatView extends ItemView {
     this.voiceViewClosed = true;
     this.chatController.setStateChangeHandler(null);
     this.chatController.cancelVoiceInput?.();
+    if (this.chatController.getChatGptPlanState?.() && this.chatController.isSending()) this.chatController.cancelActiveRequest();
     this.modelPickerPopover?.close();
     this.closeSessionHistory();
-    this.clearAllMcpToolCallCollapseTimers();
     this.fileInputEl = null;
     this.messageInputEl = null;
     this.proposalNoteContentCache.clear();
+    this.expandedProposals?.clear();
+    this.proposalResolutions?.clear();
+    this.proposalRollbacks?.clear();
     this.clearReasoningScrollFrames();
     this.clearThinkingShimmerProbeTimers();
     this.reasoningDisclosureState.clear();
     this.reasoningFinalCollapseApplied.clear();
     this.reasoningScrollState.clear();
     this.reasoningScrollTargets.clear();
+    this.activityProgress.clear();
+    this.expandedCommentaryTurns.clear();
     this.messageRenderState.clear();
     this.pendingProviderProgressMessageIds.clear();
     this.containerEl.empty();
@@ -152,6 +168,10 @@ class ChatView extends ItemView {
 
   scheduleRender(change = null) {
     if (this.voiceViewClosed) return Promise.resolve();
+    if (change?.type === "chatgpt-model-catalog" && this.refreshChatModelCatalog) {
+      this.refreshChatModelCatalog();
+      return Promise.resolve();
+    }
     const isProviderProgress = change?.type === "provider-progress" &&
       typeof change.messageId === "string" &&
       change.messageId;
@@ -234,19 +254,35 @@ class ChatView extends ItemView {
     if (this.messageInputEl?.ownerDocument?.activeElement === this.messageInputEl) this.focusCommandInputAfterRender = true;
     const timelineScrollState = this.captureTimelineScrollState();
     const root = this.contentEl;
+    root.removeClass("codriver-chat-ready");
+    const proposalRenderState = this.captureProposalRenderState(root);
+    const focused = root.ownerDocument?.activeElement;
+    const focusedCallId = focused?.closest?.("[data-codriver-tool-call-id]")?.getAttribute("data-codriver-tool-call-id");
+    const focusedControl = focused?.getAttribute?.("data-codriver-tool-control");
     this.clearReasoningScrollFrames();
     if (!(this.messageRenderState instanceof Map)) {
       this.messageRenderState = new Map();
     } else {
       this.messageRenderState.clear();
     }
+    this.activityProgress?.clear();
     root.empty();
     root.addClass("codriver-chat-view");
     this.releaseNotes?.render(root, () => this.messageInputEl?.focus());
 
     const timeline = this.renderTimeline(root);
     this.renderComposer(root);
+    if (focusedCallId && focusedControl) {
+      const card = Array.from(timeline.querySelectorAll("[data-codriver-tool-call-id]"))
+        .find((element) => element.getAttribute("data-codriver-tool-call-id") === focusedCallId);
+      const control = card?.querySelector(`[data-codriver-tool-control="${focusedControl}"]`);
+      const target = control && !control.disabled && !control.closest("[hidden]")
+        ? control : card?.querySelector(".codriver-mcp-call-toggle, .codriver-proposal-toggle");
+      target?.focus({ preventScroll: true });
+    }
+    this.restoreProposalRenderState(timeline, proposalRenderState);
     this.restoreTimelineScrollState(timeline, timelineScrollState);
+    root.addClass("codriver-chat-ready");
   }
 
   captureDraftMessage() {
@@ -261,14 +297,28 @@ class ChatView extends ItemView {
 
   renderTimeline(root) {
     const timeline = root.createDiv({ cls: "codriver-chat-timeline" });
-    for (const timelineItem of this.chatController.getTimelineItems()) {
+    const items = projectPatchProposalItems(this.chatController.getTimelineItems());
+    const turns = new Map();
+    for (const item of items) {
+      const id = item.item?.activityTurnId;
+      if (!id) continue;
+      if (!turns.has(id)) turns.set(id, []);
+      turns.get(id).push(item);
+    }
+    for (const timelineItem of items) {
+      const id = timelineItem.item?.activityTurnId;
+      if (id) {
+        if (turns.has(id)) this.renderActivityTurn(timeline, id, turns.get(id));
+        turns.delete(id);
+        continue;
+      }
       if (timelineItem.type === "message") {
         this.renderMessage(timeline, timelineItem.item);
         continue;
       }
 
       if (timelineItem.type === "proposal") {
-        this.renderApproval(timeline, timelineItem.item);
+        this.renderApproval(timeline, timelineItem.item, timelineItem.toolCall);
         continue;
       }
 
@@ -283,6 +333,79 @@ class ChatView extends ItemView {
     }
 
     return timeline;
+  }
+
+  renderActivityTurn(timeline, id, items) {
+    this.activityProgress ??= new Map();
+    this.expandedCommentaryTurns ??= new Set();
+    const turn = timeline.createDiv({ cls: "codriver-activity-turn" });
+    const messages = items.filter(({ type }) => type === "message").map(({ item }) => item);
+    const comments = [];
+    for (const message of messages) {
+      for (const text of message.activityCommentary ?? []) {
+        comments.push({ role: "assistant", author: message.author, status: "complete", content: text });
+      }
+      if (message.activityIntermediate && (message.content || message.reasoningBlocks?.length)) comments.push(message);
+      if (isActivityPreview(message)) {
+        comments.push({ role: "assistant", author: message.author, status: "streaming",
+          content: message.activityCommentaryPreview.text, previewOf: message.id });
+      }
+    }
+    const latest = comments.pop();
+    if (comments.length) {
+      const history = turn.createEl("details", { cls: "codriver-activity-history" });
+      history.open = this.expandedCommentaryTurns.has(id);
+      history.createEl("summary", { text: "Earlier commentary" });
+      history.addEventListener("toggle", () => {
+        if (history.open) this.expandedCommentaryTurns.add(id);
+        else this.expandedCommentaryTurns.delete(id);
+      });
+      for (const comment of comments) this.renderMessage(history, comment, { activityTurn: true, scrollTimeline: timeline });
+    }
+    const preview = latest && this.renderMessage(turn, latest, { activityTurn: true, scrollTimeline: timeline });
+    const activity = turn.createDiv({ cls: "codriver-request-activity" });
+    const webMessages = messages.filter((message) => message.hostedSearchPerformed || message.webSearchIntermediate ||
+      message.webSearchActivity);
+    const summary = messages.findLast((message) => message.webSearch?.searched);
+    const lastWebRound = webMessages.at(-1) ?? summary;
+    const toolRows = items.filter(({ type, toolCall }) => type === "tool-call" || toolCall);
+    const proposals = items.filter(({ type, toolCall }) => type === "proposal" && !toolCall).map(({ item }) => item);
+    activity.hidden = !lastWebRound && !toolRows.length && !proposals.length;
+    const renderTool = ({ item, toolCall }) => {
+      if (toolCall) this.renderApproval(activity, item, toolCall);
+      else this.renderMcpToolCall(activity, item);
+      for (const proposal of proposals) {
+        if (proposal.originToolCallId === (toolCall ?? item).id) this.renderApproval(activity, proposal);
+      }
+    };
+    const messageIds = new Set(messages.map(({ id: messageId }) => messageId));
+    for (const row of toolRows) {
+      if (!messageIds.has((row.toolCall ?? row.item).activityResponseId)) renderTool(row);
+    }
+    for (const message of messages) {
+      const slot = activity.createDiv({ cls: "codriver-hosted-search-slot" });
+      const webMessage = message === lastWebRound && summary
+        ? { ...message, status: "complete", webSearch: summary.webSearch }
+        : { ...message, webSearch: undefined, webSearchIntermediate: message.hostedSearchPerformed || message.webSearchIntermediate };
+      const webRow = updateWebSearchActivity(slot, webMessage, null);
+      this.activityProgress.set(message.id, {
+        activity, slot, webRow, timeline,
+        preview: latest?.previewOf === message.id ? preview : null,
+        previewId: isActivityPreview(message) ? message.activityCommentaryPreview.id : null
+      });
+      for (const row of toolRows) {
+        if ((row.toolCall ?? row.item).activityResponseId === message.id) renderTool(row);
+      }
+    }
+    const toolIds = new Set(toolRows.map(({ item, toolCall }) => (toolCall ?? item).id));
+    for (const proposal of proposals) {
+      if (!toolIds.has(proposal.originToolCallId)) this.renderApproval(activity, proposal);
+    }
+    for (const message of messages) {
+      if (!message.activityIntermediate && shouldRenderActivityAnswer(message)) {
+        this.renderMessage(turn, message, { activityTurn: true, scrollTimeline: timeline });
+      }
+    }
   }
 
   renderAttachment(timeline, attachment) {
@@ -350,7 +473,7 @@ class ChatView extends ItemView {
     }
   }
 
-  renderMessage(timeline, message) {
+  renderMessage(timeline, message, { activityTurn = false, scrollTimeline = timeline } = {}) {
     const row = timeline.createDiv({
       cls: `codriver-message-row codriver-message-row-${message.role} codriver-message-row-${message.status ?? "complete"}`
     });
@@ -387,61 +510,87 @@ class ChatView extends ItemView {
     if (message.role === "assistant") {
       meta = bubble.createDiv({ cls: "codriver-chat-message-meta" });
       meta.createSpan({ cls: "codriver-chat-message-author", text: message.author ?? "Assistant" });
-      if (message.status === "loading") {
+      if (message.status === "loading" && !message.webSearchActivity) {
         thinkingStatus = this.renderThinkingStatus(meta, "codriver-thinking-status", message.id);
       }
     }
 
     const content = bubble.createDiv({ cls: "codriver-chat-message-content" });
     const reasoning = this.renderReasoning(content, message);
+    const webActivity = activityTurn ? null : updateWebSearchActivity(content, message);
     let answer = null;
     if (message.content || message.commandName) {
       answer = content.createDiv({ cls: "codriver-chat-message-answer" });
       this.renderMessageContent(answer, message);
     }
+    if (message.role === "user" && message.attachments?.length) {
+      this.renderSentAttachments(content, message.attachments);
+    }
     this.renderRequestStatus(content, message);
 
-    if (message.status !== "loading" && message.status !== "streaming") {
+    if ((!activityTurn || message.id) && message.status !== "loading" && message.status !== "streaming") {
       this.renderMessageActions(bubble, message);
     }
 
+    const rendered = {
+      answer, bubble, content, citations: message.webSearch?.citations,
+      contentText: String(message.content ?? ""), meta, reasoning, row,
+      status: message.status ?? "complete", thinkingStatus, timeline: scrollTimeline, webActivity
+    };
     if (typeof message.id === "string" && message.id) {
       if (!(this.messageRenderState instanceof Map)) {
         this.messageRenderState = new Map();
       }
-      this.messageRenderState.set(message.id, {
-        answer,
-        bubble,
-        content,
-        contentText: String(message.content ?? ""),
-        meta,
-        reasoning,
-        row,
-        status: message.status ?? "complete",
-        thinkingStatus,
-        timeline
+      this.messageRenderState.set(message.id, rendered);
+    }
+    return rendered;
+  }
+
+  renderSentAttachments(container, attachments) {
+    const list = container.createDiv({ cls: "codriver-sent-attachments", attr: { role: "list" } });
+    for (const attachment of attachments) {
+      const chip = list.createSpan({
+        cls: "codriver-sent-attachment",
+        attr: { role: "listitem", title: attachment.name }
       });
+      const icon = chip.createSpan({ cls: "codriver-sent-attachment-icon", attr: { "aria-hidden": "true" } });
+      setIcon(icon, getAttachmentIcon(attachment));
+      chip.createSpan({ cls: "codriver-sent-attachment-name", text: attachment.name });
     }
   }
 
   renderProviderProgress(messageId) {
-    if (!(this.messageRenderState instanceof Map)) {
-      return false;
-    }
-    const rendered = this.messageRenderState.get(messageId);
+    const rendered = this.messageRenderState?.get(messageId);
     const message = this.chatController.getTimelineItems()
       .find((item) => item.type === "message" && item.item?.id === messageId)
       ?.item;
-    if (!rendered || !message || message.role !== "assistant") {
+    if (!message || message.role !== "assistant") {
       return false;
     }
 
-    const timelineScrollState = this.captureTimelineScrollState(rendered.timeline);
+    const active = this.activityProgress?.get(messageId);
+    if (!active && !rendered) return false;
+    const timeline = active?.timeline ?? rendered.timeline;
+    const timelineScrollState = this.captureTimelineScrollState(timeline);
+    if (active) {
+      const preview = isActivityPreview(message) ? message.activityCommentaryPreview : null;
+      if (active.previewId !== (preview?.id ?? null) || Boolean(rendered) !== shouldRenderActivityAnswer(message)) return false;
+      active.webRow = updateWebSearchActivity(active.slot, message, active.webRow);
+      if (active.webRow) active.activity.hidden = false;
+      if (preview && active.preview) {
+        this.updateRenderedAnswer(active.preview, { role: "assistant", status: "streaming", content: preview.text });
+      }
+      if (!rendered) {
+        this.restoreTimelineScrollState(timeline, timelineScrollState);
+        return true;
+      }
+    }
     this.updateRenderedMessageStatus(rendered, message);
     this.updateRenderedReasoning(rendered, message);
+    if (!active) rendered.webActivity = updateWebSearchActivity(rendered.content, message, rendered.webActivity, rendered.answer);
     this.updateRenderedAnswer(rendered, message);
 
-    const shouldShowThinking = message.status === "loading";
+    const shouldShowThinking = message.status === "loading" && !message.webSearchActivity && !isActivityPreview(message);
     if (shouldShowThinking && !rendered.thinkingStatus) {
       rendered.thinkingStatus = this.renderThinkingStatus(rendered.meta, "codriver-thinking-status", message.id);
     } else if (!shouldShowThinking && rendered.thinkingStatus) {
@@ -510,11 +659,13 @@ class ChatView extends ItemView {
 
   updateRenderedAnswer(rendered, message) {
     const contentText = String(message.content ?? "");
-    if (rendered.contentText === contentText) {
+    const citations = message.webSearch?.citations;
+    if (rendered.contentText === contentText && rendered.citations === citations) {
       return;
     }
     removeRenderedElement(rendered.answer);
     rendered.answer = null;
+    rendered.citations = citations;
     rendered.contentText = contentText;
     if (!contentText) {
       return;
@@ -906,37 +1057,66 @@ class ChatView extends ItemView {
     container.addClass("markdown-rendered");
     container.addClass("codriver-chat-message-markdown");
 
+    const content = message.content;
+    const citations = message.status === "complete" ? message.webSearch?.citations : null;
     const sourcePath = this.chatController.getContextState().path || "";
     this.bindInternalLinkNavigation(container, sourcePath);
+    this.bindCodeBlockCopy(container);
+    const renderCitations = () => {
+      if (citations?.length) renderWebSearchCitations(container, content, citations);
+    };
+    const fallback = () => {
+      container.textContent = content;
+      renderCitations();
+    };
+    const onRendered = (result) => {
+      if (result && typeof result.then === "function") void result.then(renderCitations, fallback);
+      else renderCitations();
+    };
     if (MarkdownRenderer && typeof MarkdownRenderer.render === "function") {
       try {
-        const renderResult = MarkdownRenderer.render(this.app, message.content, container, sourcePath, this);
-        if (renderResult && typeof renderResult.catch === "function") {
-          void renderResult.catch(() => {
-            container.textContent = message.content;
-          });
-        }
+        onRendered(MarkdownRenderer.render(this.app, content, container, sourcePath, this));
       } catch {
-        container.textContent = message.content;
+        fallback();
       }
       return;
     }
 
     if (MarkdownRenderer && typeof MarkdownRenderer.renderMarkdown === "function") {
       try {
-        const renderResult = MarkdownRenderer.renderMarkdown(message.content, container, sourcePath, this);
-        if (renderResult && typeof renderResult.catch === "function") {
-          void renderResult.catch(() => {
-            container.textContent = message.content;
-          });
-        }
+        onRendered(MarkdownRenderer.renderMarkdown(content, container, sourcePath, this));
       } catch {
-        container.textContent = message.content;
+        fallback();
       }
       return;
     }
 
-    container.textContent = message.content;
+    fallback();
+  }
+
+  bindCodeBlockCopy(container) {
+    if (typeof container.addEventListener !== "function") return;
+    this.codeBlockCopyBindings ??= new WeakSet();
+    if (this.codeBlockCopyBindings.has(container)) return;
+    this.codeBlockCopyBindings.add(container);
+    container.addEventListener("click", (event) => {
+      if (!isPrimaryClick(event)) return;
+      const button = event.target?.closest?.("button.copy-code-button");
+      const block = button?.closest("pre");
+      if (!block || !container.contains(block)) return;
+      const code = block.querySelector(":scope > code");
+      if (!code) return;
+
+      const language = Array.from(code.classList).find((name) => name.startsWith("language-"))?.slice(9) ?? "";
+      if (language.toLowerCase() === "mermaid") return;
+      event.preventDefault();
+      event.stopPropagation();
+      void this.copyChatText(formatMarkdownCodeBlock(code.textContent, language), {
+        success: "Code block copied.",
+        failure: "Unable to copy code block.",
+        ownerWindow: container.ownerDocument?.defaultView
+      });
+    }, true);
   }
 
   bindInternalLinkNavigation(container, sourcePath) {
@@ -1007,7 +1187,7 @@ class ChatView extends ItemView {
     setIcon(copyButton, "copy");
     copyButton.addEventListener("click", async (event) => {
       event.stopPropagation();
-      await this.copyMessageContent(message.content);
+      await this.copyChatText(message.content);
     });
 
     const deleteButton = actions.createEl("button", {
@@ -1194,101 +1374,247 @@ class ChatView extends ItemView {
     });
   }
 
-  async copyMessageContent(content) {
+  async copyChatText(content, { success = "Message copied.", failure = "Unable to copy message.", ownerWindow } = {}) {
     try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(content);
+      const clipboard = (ownerWindow?.navigator ?? globalThis.navigator)?.clipboard;
+      if (clipboard?.writeText) {
+        await clipboard.writeText(content);
       } else if (this.app.clipboardManager?.setClipboard) {
         this.app.clipboardManager.setClipboard(content);
       } else {
         throw new Error("Clipboard is not available.");
       }
 
-      new Notice("Message copied.");
+      new Notice(success);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unable to copy message.";
+      const message = error instanceof Error ? error.message : failure;
       new Notice(message);
     }
   }
 
-  renderApproval(timeline, proposal) {
+  renderApproval(timeline, proposal, toolCall = null) {
+    const applying = proposal.applicationState === "applying";
+    const resolved = !applying && ["accepted", "rejected", "rolled-back"].includes(proposal.status);
     const approval = timeline.createDiv({
-      cls: `codriver-approval codriver-approval-${proposal.status}`,
+      cls: `codriver-approval codriver-approval-${proposal.status}${resolved ? " is-resolved" : ""}`,
       attr: {
         "data-codriver-proposal-id": proposal.id,
-        "aria-busy": proposal.applicationState === "applying" ? "true" : "false"
+        ...(toolCall ? { "data-codriver-tool-call-id": toolCall.id } : {}),
+        "aria-busy": String(applying)
       }
     });
-    const header = approval.createDiv({ cls: "codriver-approval-header" });
-    const heading = header.createDiv({ cls: "codriver-approval-heading" });
-    heading.createDiv({ cls: "codriver-approval-path", text: proposal.notePath });
-    heading.createDiv({ cls: "codriver-approval-title", text: getProposalTitle(proposal) });
-    if (proposal.contentUnavailable) {
-      approval.createDiv({ cls: "codriver-approval-error", text: "Patch content is not stored in session history. Send a new request to prepare further changes." });
-      this.renderApprovalCardActions(approval, proposal);
-      return;
-    }
-    this.renderApprovalViewModeToggle(header, proposal);
+    const bodyId = `codriver-patch-details-${++toolDetailsSequence}`;
+    const body = resolved ? this.renderResolvedProposal(approval, proposal, bodyId) : approval;
+    this.renderProposalReview(body, proposal, toolCall, bodyId, resolved);
+    if (toolCall) this.renderMcpToolOutputWarning(approval, toolCall);
+    if (proposal.contentUnavailable || resolved) return;
 
-    this.renderApprovalDiff(approval, proposal);
-
-    if (proposal.error) {
-      approval.createDiv({ cls: "codriver-approval-error", text: proposal.error });
-    }
-    if (proposal.continuationError) {
-      approval.createDiv({ cls: "codriver-approval-error", text: proposal.continuationError });
-    }
-
-    if (proposal.applicationState === "applying") {
-      const stopButton = approval.createEl("button", { text: "Stop continuation" });
+    const actions = approval.createDiv({ cls: "codriver-approval-actions" });
+    if (applying) {
+      const stopButton = actions.createEl("button", { text: "Stop continuation",
+        attr: { type: "button", "data-codriver-proposal-control": "stop" }
+      });
       stopButton.addEventListener("click", () => {
         this.chatController.cancelProposalContinuation(proposal.id);
         this.render();
       });
       return;
     }
+    if (proposal.status !== "pending") return;
 
-    this.renderApprovalCardActions(approval, proposal);
-
-    const actions = approval.createDiv({ cls: "codriver-approval-actions" });
-    if (proposal.status === "pending") {
-      const acceptButton = actions.createEl("button", {
-        cls: "codriver-approval-button codriver-approval-button-accept"
+    const buttons = [
+      ["Accept", "accept", "check"],
+      ["Reject", "reject", "x"]
+    ].map(([label, decision, icon]) => {
+      const button = actions.createEl("button", {
+        cls: `codriver-approval-button codriver-approval-button-${decision}`,
+        attr: { type: "button", "data-codriver-proposal-control": decision }
       });
-      const acceptIcon = acceptButton.createSpan({ cls: "codriver-approval-button-icon" });
-      setIcon(acceptIcon, "check");
-      acceptButton.createSpan({ text: "Accept" });
-      acceptButton.addEventListener("click", async () => {
-        acceptButton.disabled = true;
+      setIcon(button.createSpan({ cls: "codriver-approval-button-icon", attr: { "aria-hidden": "true" } }), icon);
+      button.createSpan({ text: label });
+      button.addEventListener("click", async () => {
+        const state = this.trackProposalResolution(approval, proposal.id);
+        for (const control of buttons) control.disabled = true;
+        if (decision === "reject") {
+          this.chatController.rejectProposal(proposal.id);
+          return;
+        }
         const result = await this.chatController.acceptProposal(proposal.id);
         this.clearProposalNoteContentCache(proposal.notePath);
         new Notice(result.message);
-        this.render();
+        if (!result.ok) {
+          this.proposalResolutions.delete(proposal.id);
+          this.render();
+          const doc = this.contentEl.ownerDocument;
+          if (state.focused && doc.activeElement === doc.body) {
+            this.restoreProposalControlFocus(this.contentEl.querySelector(".codriver-chat-timeline"), proposal.id, decision);
+          }
+        }
       });
+      return button;
+    });
+  }
 
-      const rejectButton = actions.createEl("button", { cls: "codriver-approval-button codriver-approval-button-reject" });
-      const rejectIcon = rejectButton.createSpan({ cls: "codriver-approval-button-icon" });
-      setIcon(rejectIcon, "x");
-      rejectButton.createSpan({ text: "Reject" });
-      rejectButton.addEventListener("click", () => {
-        this.chatController.rejectProposal(proposal.id);
-        this.render();
+  renderResolvedProposal(approval, proposal, bodyId) {
+    this.expandedProposals ??= new Set();
+    const open = this.expandedProposals.has(proposal.id);
+    const canRollback = proposal.status === "accepted" && proposal.applicationState !== "unavailable" && !proposal.contentUnavailable;
+    const status = getProposalTitle(proposal);
+    const row = approval.createDiv({ cls: "codriver-proposal-row" });
+    const toggle = row.createEl("button", {
+      cls: "codriver-proposal-toggle",
+      attr: {
+        type: "button", "aria-expanded": String(open), "aria-controls": bodyId,
+        "aria-label": `Patch note: ${proposal.notePath}. ${status}`, "data-codriver-proposal-control": "details"
+      }
+    });
+    const title = row.createDiv({ cls: "codriver-proposal-row-title" });
+    setIcon(title.createSpan({ cls: "codriver-mcp-call-icon", attr: { "aria-hidden": "true" } }), "pencil");
+    title.createSpan({ cls: "codriver-mcp-call-title", text: "Patch note", attr: { title: proposal.notePath } });
+
+    if (canRollback) {
+      const rollback = row.createEl("button", {
+        cls: "codriver-proposal-rollback",
+        attr: { type: "button", "aria-label": `Rollback change to ${proposal.notePath}`,
+          "data-codriver-proposal-control": "rollback"
+        }
       });
-      return;
-    }
-
-    if (proposal.status === "accepted") {
-      const rollbackButton = actions.createEl("button", { cls: "codriver-approval-button codriver-approval-button-rollback" });
-      const rollbackIcon = rollbackButton.createSpan({ cls: "codriver-approval-button-icon" });
-      setIcon(rollbackIcon, "rotate-ccw");
-      rollbackButton.createSpan({ text: "Roll back" });
-      rollbackButton.addEventListener("click", async () => {
-        rollbackButton.disabled = true;
+      setIcon(rollback.createSpan({ cls: "codriver-proposal-rollback-icon", attr: { "aria-hidden": "true" } }), "rotate-ccw");
+      rollback.createSpan({ text: "Rollback" });
+      rollback.addEventListener("click", async () => {
+        if (this.proposalRollbacks?.has(proposal.id)) return;
+        this.proposalRollbacks ??= new Set();
+        const doc = approval.ownerDocument;
+        const focused = approval.contains(doc.activeElement);
+        this.proposalRollbacks.add(proposal.id);
+        rollback.disabled = true;
         const result = await this.chatController.rollbackProposal(proposal.id);
+        this.proposalRollbacks.delete(proposal.id);
         this.clearProposalNoteContentCache(proposal.notePath);
+        if (result.ok) this.expandedProposals.delete(proposal.id);
+        else this.expandedProposals.add(proposal.id);
         new Notice(result.message);
         this.render();
+        if (focused && doc.activeElement === doc.body) {
+          this.restoreProposalControlFocus(this.contentEl.querySelector(".codriver-chat-timeline"), proposal.id,
+            result.ok ? "details" : "rollback");
+        }
       });
+      rollback.disabled = this.proposalRollbacks?.has(proposal.id) === true;
+    } else {
+      row.createSpan({ cls: "codriver-proposal-status codriver-mcp-call-status-text", text: status });
+    }
+    const chevron = row.createSpan({ cls: "codriver-mcp-call-chevron codriver-proposal-chevron", attr: { "aria-hidden": "true" } });
+    setIcon(chevron, "chevron-right");
+
+    const body = approval.createDiv({ cls: "codriver-proposal-details", attr: { id: bodyId } });
+    body.hidden = !open;
+    toggle.addEventListener("click", () => {
+      const nextOpen = body.hidden;
+      body.hidden = !nextOpen;
+      toggle.setAttribute("aria-expanded", String(nextOpen));
+      if (nextOpen) this.expandedProposals.add(proposal.id);
+      else this.expandedProposals.delete(proposal.id);
+    });
+    return body;
+  }
+
+  renderProposalReview(body, proposal, toolCall, bodyId, resolved) {
+    const header = body.createDiv({ cls: "codriver-approval-header" });
+    const heading = header.createDiv({ cls: "codriver-approval-heading" });
+    if (!resolved) {
+      const title = heading.createDiv({ cls: "codriver-proposal-heading" });
+      setIcon(title.createSpan({ cls: "codriver-mcp-call-icon", attr: { "aria-hidden": "true" } }), "pencil");
+      title.createSpan({ text: "Patch note" });
+    }
+    heading.createDiv({ cls: "codriver-approval-path", text: proposal.notePath });
+    if (resolved || proposal.applicationState === "applying") {
+      heading.createDiv({ cls: "codriver-approval-title", text: getProposalTitle(proposal) });
+    }
+
+    if (proposal.contentUnavailable) {
+      body.createDiv({ cls: "codriver-approval-error", text: "Patch content is not stored in session history. Send a new request to prepare further changes." });
+    } else {
+      this.renderApprovalViewModeToggle(header, proposal);
+      this.renderApprovalDiff(body, proposal);
+    }
+    const errors = new Set([proposal.error, proposal.continuationError, proposal.canvasSynchronizationWarning, toolCall?.error]);
+    for (const error of errors) {
+      if (error) body.createDiv({ cls: "codriver-approval-error", text: error });
+    }
+    if (toolCall) {
+      const toolDetails = body.createEl("details", { cls: "codriver-proposal-tool-details" });
+      toolDetails.open = toolCall.outputWarning?.status === "pending";
+      toolDetails.createEl("summary", { text: "Tool call details" });
+      if (proposal.applicationState !== "applying") this.renderMcpToolCancel(toolDetails, toolCall);
+      this.renderMcpToolPermission(toolDetails, toolCall);
+      this.renderMcpToolInvocation(toolDetails, toolCall, bodyId);
+      this.renderMcpToolCallCardActions(toolDetails, toolCall);
+    }
+    if (proposal.applicationState !== "applying") this.renderApprovalCardActions(body, proposal);
+  }
+
+  trackProposalResolution(approval, proposalId) {
+    this.proposalResolutions ??= new Map();
+    const state = {
+      height: approval.getBoundingClientRect?.().height ?? 0,
+      focused: approval.contains?.(approval.ownerDocument?.activeElement) === true
+    };
+    this.proposalResolutions.set(proposalId, state);
+    return state;
+  }
+
+  captureProposalRenderState(root) {
+    const focused = root.ownerDocument?.activeElement;
+    return {
+      previousTimeline: this.proposalResolutions?.size ? root.querySelector(".codriver-chat-timeline") : null,
+      id: focused?.closest?.("[data-codriver-proposal-id]")?.getAttribute("data-codriver-proposal-id"),
+      control: focused?.getAttribute?.("data-codriver-proposal-control")
+    };
+  }
+
+  restoreProposalRenderState(timeline, state) {
+    if (state.id && state.control) this.restoreProposalControlFocus(timeline, state.id, state.control);
+    this.finishProposalResolutions(timeline, state.previousTimeline);
+  }
+
+  restoreProposalControlFocus(timeline, proposalId, controlName) {
+    const proposal = findProposalElement(timeline, proposalId);
+    const button = proposal?.querySelector(`[data-codriver-proposal-control="${controlName}"]`);
+    const target = button && !button.disabled && !button.closest("[hidden]") ? button : proposal?.querySelector(".codriver-proposal-toggle");
+    target?.focus({ preventScroll: true });
+  }
+
+  finishProposalResolutions(timeline, previousTimeline) {
+    for (const [id, state] of this.proposalResolutions ?? []) {
+      const approval = findProposalElement(timeline, id);
+      if (approval && !approval.classList.contains("is-resolved")) continue;
+      this.proposalResolutions.delete(id);
+      if (!approval) continue;
+      const doc = approval.ownerDocument;
+      if (state.focused && (!doc.activeElement || doc.activeElement === doc.body)) {
+        this.restoreProposalControlFocus(timeline, id, "details");
+      }
+      const target = approval.getBoundingClientRect().height;
+      if (state.height <= target || !approval.animate ||
+        doc.defaultView?.matchMedia("(prefers-reduced-motion: reduce)").matches) continue;
+      const preview = findProposalElement(previousTimeline, id)
+        ?.querySelector(".codriver-approval-diff, .codriver-approval-unified-diff, .codriver-approval-change-list")
+        ?.cloneNode(true);
+      approval.addClass("is-collapsing");
+      if (preview) {
+        const ghost = approval.createDiv({ cls: "codriver-proposal-collapse-preview", attr: { "aria-hidden": "true", inert: "" } });
+        ghost.appendChild(preview);
+      }
+      const animation = approval.animate([
+        { height: `${state.height}px` },
+        { height: `${target}px` }
+      ], { duration: PROPOSAL_COLLAPSE_MS, easing: "cubic-bezier(.24,.75,.32,1)" });
+      const cleanup = () => {
+        approval.removeClass("is-collapsing");
+        approval.querySelector(".codriver-proposal-collapse-preview")?.remove();
+      };
+      void animation.finished.then(cleanup, cleanup);
     }
   }
 
@@ -1329,6 +1655,7 @@ class ChatView extends ItemView {
         type: "button",
         "aria-label": "Side by side proposal diff view",
         "aria-pressed": String(isActive),
+        "data-codriver-proposal-control": "diff-mode",
         title: "Side by side"
       }
     });
@@ -1643,72 +1970,48 @@ class ChatView extends ItemView {
   }
 
   renderMcpToolCall(timeline, toolCall) {
+    this.expandedMcpToolCallIds ??= new Set();
+    this.collapsedMcpToolCallIds ??= new Set();
+    const defaultOpen = toolCall.status === "pending" || toolCall.status === "output-review";
+    const open = this.expandedMcpToolCallIds.has(toolCall.id) ||
+      (defaultOpen && !this.collapsedMcpToolCallIds.has(toolCall.id));
     const card = timeline.createDiv({
-      cls: `codriver-mcp-call codriver-mcp-call-${toolCall.status} ${this.getMcpToolCallCollapseClass(toolCall)}`
+      cls: `codriver-mcp-call codriver-mcp-call-${toolCall.status}`,
+      attr: { "data-codriver-tool-call-id": toolCall.id }
     });
     if (toolCall.toolName === CODRIVER_VAULT_DELETE_NOTE_TOOL_NAME) {
       card.addClass("codriver-mcp-call-destructive");
     }
-    if (this.isMcpToolCallToggleEligible(toolCall)) {
-      card.addClass("is-collapsible");
-    }
-
     const header = card.createDiv({ cls: "codriver-mcp-call-header" });
-    if (this.isMcpToolCallToggleEligible(toolCall)) {
-      header.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
+    const bodyId = `codriver-tool-details-${++toolDetailsSequence}`;
+    const toggle = header.createEl("button", {
+      cls: "codriver-mcp-call-toggle",
+      attr: { type: "button", "aria-expanded": String(open), "aria-controls": bodyId, "data-codriver-tool-control": "details" }
+    });
+    const icon = toggle.createSpan({ cls: "codriver-mcp-call-icon", attr: { "aria-hidden": "true" } });
+    setIcon(icon, getMcpToolCallIcon(toolCall));
+    const toolTitle = toolCall.toolTitle || toolCall.toolName;
+    toggle.createSpan({
+      cls: toolCall.status === "running" ? "codriver-mcp-call-title codriver-thinking-shimmer" : "codriver-mcp-call-title",
+      text: toolTitle, attr: { title: toolTitle }
+    });
+    const status = getMcpToolCallStatusLabel(toolCall.status);
+    toggle.createSpan({ cls: "codriver-mcp-call-status-text", text: status });
+    const chevron = toggle.createSpan({ cls: "codriver-mcp-call-chevron", attr: { "aria-hidden": "true" } });
+    setIcon(chevron, "chevron-right");
+    this.renderMcpToolCancel(header, toolCall);
+    const body = card.createDiv({ cls: "codriver-mcp-call-body", attr: { id: bodyId } });
+    body.hidden = !open;
+    toggle.addEventListener("click", () => {
+      const nextOpen = body.hidden;
+      body.hidden = !nextOpen;
+      toggle.setAttribute("aria-expanded", String(nextOpen));
+      this.expandedMcpToolCallIds.delete(toolCall.id);
+      this.collapsedMcpToolCallIds.delete(toolCall.id);
+      (nextOpen ? this.expandedMcpToolCallIds : this.collapsedMcpToolCallIds).add(toolCall.id);
+    });
+    this.renderMcpToolPermission(body, toolCall);
 
-        if (isMcpToolCallInteractiveTarget(event.target, card)) {
-          return;
-        }
-
-        this.toggleMcpToolCallCollapse(toolCall.id, card);
-      });
-    }
-    const heading = header.createDiv({ cls: "codriver-mcp-call-heading" });
-    const titleRow = heading.createDiv({ cls: "codriver-mcp-call-title-row" });
-    titleRow.createDiv({ cls: "codriver-mcp-call-title", text: toolCall.toolTitle || toolCall.toolName });
-    if (toolCall.status === "running") {
-      titleRow.createSpan({
-        cls: "codriver-mcp-call-status-text",
-        text: "running"
-      });
-    }
-
-    if (toolCall.automaticPermissionReadonly !== true) {
-      const permission = header.createEl("label", { cls: "codriver-mcp-call-permission" });
-      const checkbox = permission.createEl("input", {
-        attr: {
-          type: "checkbox",
-          title: "Allow this tool without confirmation"
-        }
-      });
-      checkbox.checked = toolCall.allowAutomaticExecution === true;
-      checkbox.addEventListener("change", async () => {
-        const result = await this.chatController.setMcpToolCallAutomaticPermission(toolCall.id, checkbox.checked);
-        new Notice(result.message);
-        this.render();
-      });
-      permission.createSpan({ text: "Allow automatically" });
-    }
-
-    if (this.isMcpToolCallToggleEligible(toolCall)) {
-      const collapsedStatus = header.createSpan({
-        cls: "codriver-mcp-call-collapsed-status-icon",
-        attr: {
-          "aria-label": getMcpToolCallStatusLabel(toolCall.status),
-          title: getMcpToolCallStatusLabel(toolCall.status)
-        }
-      });
-      if (toolCall.status === "running") {
-        collapsedStatus.createSpan({ cls: "codriver-mcp-call-running-dot" });
-      } else {
-        setIcon(collapsedStatus, getMcpToolCallStatusIcon(toolCall.status));
-      }
-    }
-
-    const body = card.createDiv({ cls: "codriver-mcp-call-body" });
     if (toolCall.toolName === CODRIVER_VAULT_CREATE_NOTE_TOOL_NAME && toolCall.createNoteReview) {
       this.renderCreateNoteReview(body, toolCall);
     }
@@ -1720,57 +2023,23 @@ class ChatView extends ItemView {
     }
     this.renderMcpMutationSummary(body, toolCall);
     this.renderMcpToolCallWritePreview(body, toolCall);
-    this.renderMcpToolCallBlock(body, "Arguments", formatJsonValue(toolCall.arguments));
-
-    if (toolCall.output) {
-      this.renderMcpToolCallBlock(body, "Output", toolCall.output);
-    }
-
-    if (toolCall.outputWarning?.status === "pending") {
-      const warning = body.createDiv({ cls: "codriver-mcp-output-warning", attr: { role: "alert" } });
-      warning.createDiv({ cls: "codriver-mcp-output-warning-title", text: "Output chars warning" });
-      warning.createDiv({
-        text: `This tool returned ${formatNumber(toolCall.outputWarning.currentCharacters)} characters, above Output chars ${formatNumber(toolCall.outputWarning.maximumCharacters)}. Review Arguments and Output, then choose Continue to send the full result or Stop to send an error to the model.`
-      });
-    }
+    this.renderMcpToolInvocation(body, toolCall, bodyId);
+    this.renderMcpToolOutputWarning(card, toolCall);
 
     if (toolCall.error) {
       body.createDiv({ cls: "codriver-mcp-call-error-text", text: toolCall.error });
     }
 
-    this.renderMcpToolCallCardActions(card, toolCall);
+    this.renderMcpToolCallCardActions(body, toolCall);
 
-    const actions = card.createDiv({
-      cls: "codriver-mcp-call-actions",
-      ...(toolCall.outputWarning?.status === "pending"
-        ? { attr: { role: "group", "aria-label": "MCP output size warning actions" } }
-        : {})
-    });
-    if (toolCall.outputWarning?.status === "pending") {
-      const buttons = [
-        ["continue", "Continue", "Send this complete MCP tool result to the model."],
-        ["stop", "Stop", "Send a tool error to the model without this result."]
-      ].map(([decision, label, title]) => {
-        const button = actions.createEl("button", {
-          cls: `codriver-approval-button codriver-context-warning-${decision}`,
-          text: label, attr: { title, "aria-label": title }
-        });
-        button.addEventListener("click", async (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          for (const item of buttons) item.disabled = true;
-          const result = await this.chatController.resolveMcpLimitWarning(toolCall.outputWarning.id, decision);
-          if (result?.ok === false && result.message) new Notice(result.message);
-          this.render();
-        });
-        return button;
-      });
-    }
+    const actions = card.createDiv({ cls: "codriver-mcp-call-actions" });
     if (toolCall.executionBlockMessage) {
       actions.createDiv({ cls: "codriver-mcp-call-error-text", text: toolCall.executionBlockMessage });
     }
     if (toolCall.status === "pending") {
-      const approveButton = actions.createEl("button", { cls: "codriver-approval-button codriver-approval-button-accept" });
+      const approveButton = actions.createEl("button", {
+        cls: "codriver-approval-button codriver-approval-button-accept", attr: { "data-codriver-tool-control": "approve" }
+      });
       approveButton.disabled = Boolean(toolCall.executionBlockMessage);
       const approveIcon = approveButton.createSpan({ cls: "codriver-approval-button-icon" });
       setIcon(approveIcon, toolCall.toolName === CODRIVER_VAULT_DELETE_NOTE_TOOL_NAME ? "trash-2" : "check");
@@ -1786,7 +2055,9 @@ class ChatView extends ItemView {
         this.render();
       });
 
-      const rejectButton = actions.createEl("button", { cls: "codriver-approval-button codriver-approval-button-reject" });
+      const rejectButton = actions.createEl("button", {
+        cls: "codriver-approval-button codriver-approval-button-reject", attr: { "data-codriver-tool-control": "reject" }
+      });
       const rejectIcon = rejectButton.createSpan({ cls: "codriver-approval-button-icon" });
       setIcon(rejectIcon, "x");
       rejectButton.createSpan({ text: "Reject" });
@@ -1823,160 +2094,118 @@ class ChatView extends ItemView {
       });
     }
 
-    this.scheduleMcpToolCallAutoCollapse(toolCall, card);
   }
 
-  getMcpToolCallCollapseClass(toolCall) {
-    if (!this.isMcpToolCallToggleEligible(toolCall)) {
-      this.clearMcpToolCallCollapseState(toolCall.id);
-      return "";
+  renderMcpToolCancel(parent, toolCall) {
+    if (toolCall.status === "running" && toolCall.toolName !== CODRIVER_VAULT_MOVE_FILE_TOOL_NAME) {
+      const cancel = parent.createEl("button", {
+        cls: "codriver-mcp-call-cancel",
+        attr: { type: "button", title: "Cancel tool call", "aria-label": "Cancel tool call", "data-codriver-tool-control": "cancel" }
+      });
+      setIcon(cancel, "square");
+      cancel.addEventListener("click", () => {
+        const result = this.chatController.cancelMcpToolCall(toolCall.id);
+        new Notice(result.message);
+        this.render();
+      });
     }
-
-    if (this.collapsedMcpToolCallIds.has(toolCall.id)) {
-      return "is-collapsed";
-    }
-
-    if (this.autoCollapsingMcpToolCallIds.has(toolCall.id)) {
-      return "is-auto-collapsing";
-    }
-
-    if (this.expandedMcpToolCallIds.has(toolCall.id)) {
-      return "";
-    }
-
-    this.collapsedMcpToolCallIds.add(toolCall.id);
-    return "is-collapsed";
   }
 
-  isMcpToolCallAutoCollapseEligible(toolCall) {
-    return toolCall?.status === "complete";
-  }
-
-  isMcpToolCallToggleEligible(toolCall) {
-    return ["queued", "running", "complete", "error", "cancelled", "rejected"].includes(toolCall?.status);
-  }
-
-  isMcpToolCallVisuallyCollapsed(toolCallId) {
-    return this.collapsedMcpToolCallIds.has(toolCallId) ||
-      this.autoCollapsingMcpToolCallIds.has(toolCallId);
-  }
-
-  scheduleMcpToolCallAutoCollapse(toolCall, card) {
-    if (
-      !this.isMcpToolCallAutoCollapseEligible(toolCall) ||
-      this.collapsedMcpToolCallIds.has(toolCall.id) ||
-      this.autoCollapsingMcpToolCallIds.has(toolCall.id) ||
-      this.expandedMcpToolCallIds.has(toolCall.id)
-    ) {
-      return;
-    }
-
-    const existingState = this.mcpToolCallCollapseTimers.get(toolCall.id);
-    if (existingState?.startTimer) {
-      existingState.card = card;
-      return;
-    }
-
-    if (existingState) {
-      return;
-    }
-
-    const startTimer = window.setTimeout(() => {
-      const state = this.mcpToolCallCollapseTimers.get(toolCall.id);
-      if (state?.startTimer) {
-        window.clearTimeout(state.startTimer);
-      }
-      this.mcpToolCallCollapseTimers.delete(toolCall.id);
-
-      if (
-        this.expandedMcpToolCallIds.has(toolCall.id) ||
-        this.collapsedMcpToolCallIds.has(toolCall.id)
-      ) {
-        return;
-      }
-
-      this.autoCollapsingMcpToolCallIds.add(toolCall.id);
-      const currentCard = state?.card ?? card;
-      if (currentCard.isConnected) {
-        currentCard.addClass("is-auto-collapsing");
-      }
-
-      const finishTimer = window.setTimeout(() => {
-        const current = this.mcpToolCallCollapseTimers.get(toolCall.id);
-        if (current?.finishTimer) {
-          window.clearTimeout(current.finishTimer);
+  renderMcpToolPermission(body, toolCall) {
+    if (toolCall.automaticPermissionReadonly !== true) {
+      const permission = body.createEl("label", { cls: "codriver-mcp-call-permission" });
+      const checkbox = permission.createEl("input", {
+        attr: {
+          type: "checkbox",
+          title: "Allow this tool without confirmation",
+          "data-codriver-tool-control": "permission"
         }
-        this.mcpToolCallCollapseTimers.delete(toolCall.id);
-        this.autoCollapsingMcpToolCallIds.delete(toolCall.id);
-
-        if (!this.expandedMcpToolCallIds.has(toolCall.id)) {
-          this.collapsedMcpToolCallIds.add(toolCall.id);
-        }
-
-        const finalCard = current?.card ?? currentCard;
-        if (finalCard.isConnected) {
-          finalCard.removeClass("is-auto-collapsing");
-          finalCard.addClass("is-collapsed");
-        }
-      }, 180);
-
-      this.mcpToolCallCollapseTimers.set(toolCall.id, { finishTimer, card: currentCard });
-    }, 500);
-
-    this.mcpToolCallCollapseTimers.set(toolCall.id, { startTimer, card });
-  }
-
-  toggleMcpToolCallCollapse(toolCallId, card) {
-    if (this.isMcpToolCallVisuallyCollapsed(toolCallId)) {
-      this.expandMcpToolCall(toolCallId);
-      card.removeClass("is-collapsed");
-      card.removeClass("is-auto-collapsing");
-      return;
+      });
+      checkbox.checked = toolCall.allowAutomaticExecution === true;
+      checkbox.addEventListener("change", async () => {
+        const result = await this.chatController.setMcpToolCallAutomaticPermission(toolCall.id, checkbox.checked);
+        new Notice(result.message);
+        this.render();
+      });
+      permission.createSpan({ text: "Allow automatically" });
     }
-
-    this.clearMcpToolCallCollapseTimers(toolCallId);
-    this.autoCollapsingMcpToolCallIds.delete(toolCallId);
-    this.expandedMcpToolCallIds.delete(toolCallId);
-    this.collapsedMcpToolCallIds.add(toolCallId);
-    card.removeClass("is-auto-collapsing");
-    card.addClass("is-collapsed");
   }
 
-  expandMcpToolCall(toolCallId) {
-    this.clearMcpToolCallCollapseTimers(toolCallId);
-    this.autoCollapsingMcpToolCallIds.delete(toolCallId);
-    this.collapsedMcpToolCallIds.delete(toolCallId);
-    this.expandedMcpToolCallIds.add(toolCallId);
+  renderMcpToolOutputWarning(card, toolCall) {
+    if (toolCall.outputWarning?.status !== "pending") return;
+    const warning = card.createDiv({ cls: "codriver-mcp-output-warning", attr: { role: "alert" } });
+    warning.createDiv({ cls: "codriver-mcp-output-warning-title", text: "Output chars warning" });
+    warning.createDiv({
+      text: `This tool returned ${formatNumber(toolCall.outputWarning.currentCharacters)} characters, above Output chars ${formatNumber(toolCall.outputWarning.maximumCharacters)}. Review the call details, then choose Continue to send the full result or Stop to send an error to the model.`
+    });
+    const actions = card.createDiv({ cls: "codriver-mcp-call-actions",
+      attr: { role: "group", "aria-label": "MCP output size warning actions" }
+    });
+    const buttons = [
+      ["continue", "Continue", "Send this complete MCP tool result to the model."],
+      ["stop", "Stop", "Send a tool error to the model without this result."]
+    ].map(([decision, label, title]) => {
+      const button = actions.createEl("button", {
+        cls: `codriver-approval-button codriver-context-warning-${decision}`,
+        text: label, attr: { title, "aria-label": title, "data-codriver-tool-control": decision }
+      });
+      button.addEventListener("click", async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        for (const item of buttons) item.disabled = true;
+        const result = await this.chatController.resolveMcpLimitWarning(toolCall.outputWarning.id, decision);
+        if (result?.ok === false && result.message) new Notice(result.message);
+        this.render();
+      });
+      return button;
+    });
+  }
+
+  renderMcpToolInvocation(body, toolCall, bodyId) {
+    this.expandedMcpArgumentIds ??= new Set();
+    const args = Object.entries(toolCall.arguments ?? {}).map(([name, value]) => {
+      const full = JSON.stringify(value) ?? "undefined";
+      return { name, full, preview: formatMcpArgumentPreview(value, full) };
+    });
+    const compact = args.some(({ full, preview }) => full !== preview);
+    const formatInvocation = (expanded) => {
+      const values = args.map(({ name, full, preview }) => `${name}=${expanded ? full : preview}`);
+      return `${toolCall.toolName}(${values.join(", ")})`;
+    };
+    const expanded = this.expandedMcpArgumentIds.has(toolCall.id);
+    const snippet = body.createEl("pre", {
+      cls: "codriver-mcp-call-code",
+      attr: toolCall.output || compact
+        ? { tabindex: "0", "aria-label": toolCall.output ? "Tool invocation and output" : "Tool invocation" } : {}
+    }).createEl("code");
+    const invocationId = `${bodyId}-invocation`;
+    const invocation = snippet.createSpan({
+      cls: "codriver-mcp-call-invocation", text: formatInvocation(expanded), attr: { id: invocationId }
+    });
+    if (toolCall.output) snippet.createSpan({ text: `\n${toolCall.output}` });
+    if (!compact) return;
+
+    const button = body.createEl("button", {
+      cls: "codriver-mcp-arguments-toggle",
+      text: expanded ? "Hide full arguments" : "Show full arguments",
+      attr: { type: "button", "aria-expanded": String(expanded), "aria-controls": invocationId,
+        "data-codriver-tool-control": "arguments" }
+    });
+    button.addEventListener("click", () => {
+      const current = this.expandedMcpArgumentIds;
+      const showFull = !current.has(toolCall.id);
+      if (showFull) current.add(toolCall.id);
+      else current.delete(toolCall.id);
+      invocation.textContent = formatInvocation(showFull);
+      button.textContent = showFull ? "Hide full arguments" : "Show full arguments";
+      button.setAttribute("aria-expanded", String(showFull));
+    });
   }
 
   clearMcpToolCallCollapseState(toolCallId) {
-    this.clearMcpToolCallCollapseTimers(toolCallId);
-    this.autoCollapsingMcpToolCallIds.delete(toolCallId);
-    this.collapsedMcpToolCallIds.delete(toolCallId);
     this.expandedMcpToolCallIds.delete(toolCallId);
-  }
-
-  clearMcpToolCallCollapseTimers(toolCallId) {
-    const state = this.mcpToolCallCollapseTimers.get(toolCallId);
-    if (state?.startTimer) {
-      window.clearTimeout(state.startTimer);
-    }
-    if (state?.finishTimer) {
-      window.clearTimeout(state.finishTimer);
-    }
-    this.mcpToolCallCollapseTimers.delete(toolCallId);
-  }
-
-  clearAllMcpToolCallCollapseTimers() {
-    for (const toolCallId of this.mcpToolCallCollapseTimers.keys()) {
-      this.clearMcpToolCallCollapseTimers(toolCallId);
-    }
-  }
-
-  renderMcpToolCallBlock(container, label, value) {
-    const block = container.createEl("details", { cls: "codriver-mcp-call-block" });
-    block.createEl("summary", { cls: "codriver-mcp-call-block-summary", text: label });
-    block.createEl("pre", { cls: "codriver-mcp-call-code", text: value || "(empty)" });
+    this.collapsedMcpToolCallIds.delete(toolCallId);
+    this.expandedMcpArgumentIds?.delete(toolCallId);
   }
 
   renderAudioTranscriptionReview(container, toolCall) {
@@ -2080,12 +2309,12 @@ class ChatView extends ItemView {
       });
     }
 
-    const content = panel.createEl("details", { cls: "codriver-mcp-call-block codriver-create-note-review-content" });
+    const content = panel.createEl("details", { cls: "codriver-create-note-review-content" });
     content.open = review.contentUnavailable !== true && (
       toolCall.status === "pending" || toolCall.status === "queued" || toolCall.status === "running"
     );
     content.createEl("summary", {
-      cls: "codriver-mcp-call-block-summary",
+      cls: "codriver-create-note-review-summary",
       text: `Content (${review.characterCount ?? 0} characters)`
     });
     content.createEl("pre", {
@@ -2149,27 +2378,8 @@ class ChatView extends ItemView {
   }
 
   renderMcpToolCallCardActions(card, toolCall) {
-    const actions = card.createDiv({ cls: "codriver-approval-card-actions codriver-message-actions" });
+    const actions = card.createDiv({ cls: "codriver-mcp-call-detail-actions" });
     actions.createSpan({ cls: "codriver-chat-message-time", text: toolCall.time ?? "" });
-
-    if (
-      toolCall.status === "running" &&
-      toolCall.toolName !== CODRIVER_VAULT_MOVE_FILE_TOOL_NAME
-    ) {
-      const cancelButton = actions.createEl("button", {
-        cls: "codriver-message-action-button",
-        attr: {
-          title: "Cancel tool call"
-        }
-      });
-      setIcon(cancelButton, "square");
-      cancelButton.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const result = this.chatController.cancelMcpToolCall(toolCall.id);
-        new Notice(result.message);
-        this.render();
-      });
-    }
 
     if (toolCall.status !== "output-review" &&
       !(toolCall.status === "running" && toolCall.toolName === CODRIVER_VAULT_MOVE_FILE_TOOL_NAME)) {
@@ -2356,6 +2566,13 @@ class ChatView extends ItemView {
 
   renderComposer(root) {
     const composer = root.createDiv({ cls: "codriver-chat-composer" });
+    const chatGptPlan = this.chatController.getChatGptPlanState?.();
+    const planStatus = chatGptPlan
+      ? composer.createDiv({ cls: "codriver-chat-plan-status", attr: { role: "status" } }) : null;
+    if (planStatus) {
+      planStatus.textContent = chatGptPlan.problem;
+      planStatus.hidden = !chatGptPlan.problem;
+    }
 
     this.renderActiveSkills(composer);
 
@@ -2375,15 +2592,12 @@ class ChatView extends ItemView {
             contenteditable: "true",
             role: "textbox",
             "aria-multiline": "true",
-            "aria-label": "Message",
-            "data-placeholder": "Ask CoDriver... (type / for skills or @ for commands)"
+            "aria-label": "Message"
           }
         })
       : inputShell.createEl("textarea", {
           cls: "codriver-chat-input",
-          attr: {
-            placeholder: "Ask CoDriver... (type / for skills or @ for commands)"
-          }
+          attr: { "aria-label": "Message" }
         });
     if (selectedRange) {
       input.createSpan({ text: this.draftMessage.slice(0, selectedRange.start) });
@@ -2404,7 +2618,7 @@ class ChatView extends ItemView {
     let sendButton = null;
 
     const submitDraft = async () => {
-      if (this.chatController.isVoiceInputBusy?.()) return;
+      if (this.chatController.isSending() || this.chatController.isVoiceInputBusy?.()) return;
       const currentValue = this.getComposerValue(input);
       if (!this.chatController.canSendDraft(currentValue) && !this.draftCommandId) {
         return;
@@ -2470,17 +2684,18 @@ class ChatView extends ItemView {
     });
     this.renderSkillSuggestions(suggestions, input);
     this.renderCommandSuggestions(suggestions, input);
-    if (this.focusCommandInputAfterRender) {
-      this.focusCommandInputAfterRender = false;
-      input.focus();
+    const restoreEditorFocus = this.focusCommandInputAfterRender;
+    this.focusCommandInputAfterRender = false;
+    if (restoreEditorFocus) input.focus();
+    if (restoreEditorFocus || (!selectedRange && Number.isInteger(this.draftSelectionStart))) {
       const currentValue = this.getComposerValue(input);
       const start = Number.isInteger(this.draftSelectionStart) ? this.draftSelectionStart : currentValue.length;
       const end = Number.isInteger(this.draftSelectionEnd) ? this.draftSelectionEnd : start;
       this.setComposerSelection(input, start, end);
-      this.rememberVoiceCaret(input, true);
     }
+    if (restoreEditorFocus) this.rememberVoiceCaret(input, true);
 
-    const actionRow = composer.createDiv({ cls: "codriver-composer-actions" });
+    const actionRow = inputShell.createDiv({ cls: "codriver-composer-actions" });
     const modelControls = actionRow.createDiv({ cls: "codriver-model-controls" });
     const contextPicker = modelControls.createDiv({ cls: "codriver-context-picker" });
     const fileInput = contextPicker.createEl("input", {
@@ -2498,38 +2713,109 @@ class ChatView extends ItemView {
     });
 
     this.renderContextPicker(contextPicker, fileInput);
-    const modelPicker = modelControls.createDiv({ cls: "codriver-model-picker" });
     const modelChoices = this.chatController.getModelChoices();
-
-    const selectedProviderId = this.chatController.getSelectedProviderId();
+    const canReloadChatGptModels = this.chatController.canReloadChatGptModelChoices?.();
+    const effort = this.chatController.getChatReasoningEffort?.();
+    const selectedProviderId = effort?.providerId || this.chatController.getSelectedProviderId();
     const selectedModelId = this.chatController.getSelectedModelId();
-    const modelPickerButton = modelPicker.createEl("button", {
-      cls: "codriver-model-picker-button",
-      attr: { type: "button", "aria-label": "Select model" }
+    const modelPickerButton = modelControls.createEl("button", {
+      cls: "codriver-composer-model-button",
+      attr: { type: "button" }
     });
-    setIcon(modelPickerButton, "bot");
     this.modelPickerButtonEl = modelPickerButton;
-    modelPickerButton.disabled = modelChoices.length === 0;
-    if (modelPickerButton.disabled) modelPickerButton.setAttribute("aria-description", "No visible models");
-    modelPicker.createDiv({
-      cls: "codriver-selected-model-name",
-      text: selectedModelId || "No model"
+    let modelDisplayName = chatGptPlan?.modelLabel || selectedModelId;
+    const modelName = modelPickerButton.createSpan({
+      cls: "codriver-composer-model-name",
+      text: modelDisplayName || "No model"
     });
-    bindModelPicker(this, modelPickerButton, {
-      label: "Select model", compact: true, preferAbove: true,
-      selectedValue: encodeModelOptionValue(selectedProviderId, selectedModelId),
-      groups: modelChoices.map((provider) => ({
-        label: provider.providerName,
-        models: provider.models.map((model) => ({ model, label: model, value: encodeModelOptionValue(provider.providerId, model) }))
-      })),
-      onChoose: (value) => {
-        this.draftMessage = this.getComposerValue(input);
-        const selection = decodeModelOptionValue(value);
-        void this.chatController.selectModel(selection.modelId, selection.providerId);
-        this.render();
-        this.modelPickerButtonEl?.focus();
+    const modelEffortLabel = effort?.options.length ? modelPickerButton.createSpan({ cls: "codriver-composer-model-effort" }) : null;
+    const modelChevron = modelPickerButton.createSpan({ cls: "codriver-composer-model-chevron", attr: { "aria-hidden": "true" } });
+    setIcon(modelChevron, "chevron-down");
+    const updateModelLabel = (value) => {
+      const level = modelEffortLabel ? formatReasoningEffort(value) : "";
+      if (modelEffortLabel) modelEffortLabel.textContent = `\u00b7 ${level}`;
+      modelPickerButton.setAttribute("aria-label", ["Select model", modelDisplayName, level].filter(Boolean).join(", "));
+    };
+    const getGroups = (choices) => choices.map((provider) => ({
+      label: provider.providerName,
+      models: provider.models.map((model) => {
+        const label = provider.modelLabels?.[model] || model;
+        return { model: label === model ? model : `${label} ${model}`, label,
+          value: encodeModelOptionValue(provider.providerId, model, provider.accountId) };
+      })
+    }));
+    let catalogActionButton = null;
+    const getCatalogAction = () => this.chatController.getChatGptModelCatalogAction?.();
+    const updateCatalogAction = (container) => {
+      const action = getCatalogAction();
+      const existing = catalogActionButton && container.contains(catalogActionButton) ? catalogActionButton : null;
+      if (existing && existing.ownerDocument.activeElement === existing && action !== "retry") {
+        this.modelPickerPopover?.search?.focus({ preventScroll: true });
       }
-    });
+      if (!action) {
+        existing?.remove();
+        catalogActionButton = null;
+        return;
+      }
+      if (!existing) {
+        catalogActionButton = container.createEl("button", { attr: { type: "button" } });
+        catalogActionButton.addEventListener("click", async () => {
+          try { await this.chatController.reloadChatGptModelChoices(); }
+          catch (error) { new Notice(error.message); }
+        });
+      }
+      catalogActionButton.disabled = action === "loading";
+      catalogActionButton.textContent = action === "loading" ? "Loading ChatGPT models..." : "Load ChatGPT models";
+    };
+    const pickerOptions = {
+      label: "Select model", compact: true, searchFirst: true, preferAbove: true, reopenOnChoose: true,
+      selectedValue: encodeModelOptionValue(selectedProviderId, selectedModelId, chatGptPlan?.accountId),
+      groups: getGroups(modelChoices),
+      renderFooter: modelEffortLabel || getCatalogAction() ? (container) => {
+        if (modelEffortLabel) this.renderModelEffortSlider(container, effort, updateModelLabel);
+        updateCatalogAction(container);
+      } : null,
+      onChoose: async (value, pickerState) => {
+        this.captureDraftMessage();
+        const selection = decodeModelOptionValue(value);
+        try {
+          const result = await this.chatController.selectModel(selection.modelId, selection.providerId, selection.accountId);
+          if (result?.message) new Notice(result.message);
+        } catch (error) { new Notice(error.message); }
+        if (this.pendingRenderPromise) await this.pendingRenderPromise;
+        if (this.voiceViewClosed || this.modelPickerPopover) return;
+        if (this.modelPickerButtonEl === modelPickerButton) this.render();
+        this.openChatModelPicker?.(pickerState);
+      }
+    };
+    this.openChatModelPicker = bindModelPicker(this, modelPickerButton, pickerOptions);
+    const updatePickerAvailability = (choices, canReload) => {
+      modelPickerButton.disabled = choices.length === 0 && !canReload;
+      if (modelPickerButton.disabled) modelPickerButton.setAttribute("aria-description", "No visible models");
+      else modelPickerButton.removeAttribute("aria-description");
+    };
+    updatePickerAvailability(modelChoices, canReloadChatGptModels);
+    updateModelLabel(effort?.value ?? "");
+    this.refreshChatModelCatalog = () => {
+      const choices = this.chatController.getModelChoices();
+      const plan = this.chatController.getChatGptPlanState?.();
+      const currentEffort = this.chatController.getChatReasoningEffort?.();
+      pickerOptions.groups = getGroups(choices);
+      updatePickerAvailability(choices, this.chatController.canReloadChatGptModelChoices?.());
+      if (planStatus && plan) {
+        planStatus.textContent = plan.problem;
+        planStatus.hidden = !plan.problem;
+        modelDisplayName = plan.modelLabel || selectedModelId;
+        modelName.textContent = modelDisplayName || "No model";
+        updateModelLabel(currentEffort?.value ?? "");
+      }
+      const popover = this.modelPickerPopover;
+      if (popover?.button === modelPickerButton && popover.element) {
+        updateCatalogAction(popover.element);
+        popover.updateGroups(pickerOptions.groups);
+        popover.position();
+      }
+    };
     this.renderMcpServerPicker(modelControls);
     this.renderRequestInfoButton(modelControls);
 
@@ -2576,6 +2862,37 @@ class ChatView extends ItemView {
       composer.createDiv({ cls: `codriver-voice-status${voiceState.error ? " codriver-voice-error" : ""}`, text: voiceStatusText,
         attr: { role: "status", "aria-live": "polite", title: voiceStatusText } });
     }
+  }
+
+  renderModelEffortSlider(container, effort, onChange) {
+    const levels = effort.options;
+    const section = container.createDiv({ cls: "codriver-model-effort" });
+    section.createSpan({ cls: "codriver-model-effort-label", text: "Effort" });
+    const slider = section.createEl("input", {
+      cls: "codriver-model-effort-slider",
+      attr: { type: "range", min: "0", max: String(levels.length - 1), step: "1", "aria-label": "Reasoning effort" }
+    });
+    slider.disabled = levels.length === 1;
+    const value = section.createSpan({ cls: "codriver-model-effort-value" });
+    let current = effort.value;
+    const updateValue = (level) => {
+      const text = formatReasoningEffort(level);
+      slider.value = String(levels.indexOf(level));
+      slider.setAttribute("aria-valuetext", level === "xhigh" ? "Extra high" : text);
+      value.textContent = text;
+    };
+    updateValue(effort.value);
+    slider.addEventListener("input", () => {
+      const level = levels[Number(slider.value)];
+      if (level === current) return;
+      if (this.chatController.setChatReasoningEffort(level, effort.key)) {
+        current = level;
+        onChange(level);
+      } else {
+        new Notice("Could not save the reasoning effort. Open the model picker and try again.");
+      }
+      updateValue(current);
+    });
   }
 
   renderVoiceInputControls(trailingActions, input, voiceConfiguration, voiceState) {
@@ -3004,6 +3321,10 @@ class ChatView extends ItemView {
     }
 
     this.renderRequestContextBudgetControl(panel);
+    if (info.provider?.id === CHATGPT_PLAN_PROVIDER_ID || (!info.requestId && this.chatController.getChatGptPlanState?.())) {
+      panel.createDiv({ cls: "codriver-request-info-section" }).createEl("a", { text: "Manage usage",
+        attr: { href: CHATGPT_USAGE_URL, target: "_blank", rel: "noopener noreferrer" } });
+    }
   }
 
   renderRequestInfoRow(container, label, value) {
@@ -3071,6 +3392,7 @@ class ChatView extends ItemView {
 
       const onChooseSession = async (session) => {
         try {
+          this.expandedCommentaryTurns?.clear();
           const result = await this.chatController.loadSavedSession(session.path);
           if (result?.ok === false) {
             new Notice(result.message || "Unable to load session.");
@@ -3461,10 +3783,14 @@ function createChatTimelineRenderer(host, chatController, diagnostics = null, on
 }
 
 function disposeChatTimelineRenderer(renderer) {
-  renderer?.clearAllMcpToolCallCollapseTimers?.();
+  renderer?.activityProgress?.clear?.();
+  renderer?.expandedCommentaryTurns?.clear?.();
   renderer?.clearReasoningScrollFrames?.();
   renderer?.clearThinkingShimmerProbeTimers?.();
   renderer?.proposalNoteContentCache?.clear?.();
+  renderer?.expandedProposals?.clear?.();
+  renderer?.proposalResolutions?.clear?.();
+  renderer?.proposalRollbacks?.clear?.();
   renderer?.reasoningDisclosureState?.clear?.();
   renderer?.reasoningFinalCollapseApplied?.clear?.();
   renderer?.reasoningScrollState?.clear?.();
@@ -3620,12 +3946,18 @@ module.exports = {
   encodeModelOptionValue
 };
 
-function encodeModelOptionValue(providerId, modelId) {
+function formatReasoningEffort(value) {
+  if (!value) return "";
+  if (value === "xhigh") return "X-high";
+  return value[0].toUpperCase() + value.slice(1);
+}
+
+function encodeModelOptionValue(providerId, modelId, accountId) {
   if (!providerId || !modelId) {
     return "";
   }
 
-  return JSON.stringify([providerId, modelId]);
+  return JSON.stringify(accountId ? [providerId, modelId, accountId] : [providerId, modelId]);
 }
 
 function decodeModelOptionValue(value) {
@@ -3634,7 +3966,8 @@ function decodeModelOptionValue(value) {
     if (Array.isArray(parsed) && parsed.length >= 2) {
       return {
         providerId: typeof parsed[0] === "string" ? parsed[0] : "",
-        modelId: typeof parsed[1] === "string" ? parsed[1] : ""
+        modelId: typeof parsed[1] === "string" ? parsed[1] : "",
+        accountId: typeof parsed[2] === "string" ? parsed[2] : undefined
       };
     }
   } catch {
@@ -3759,6 +4092,51 @@ function findProposalElement(timeline, proposalId) {
 
   return Array.from(timeline.querySelectorAll(".codriver-approval"))
     .find((element) => element.getAttribute("data-codriver-proposal-id") === proposalId) ?? null;
+}
+
+function projectPatchProposalItems(items) {
+  const patchCalls = new Map();
+  for (const entry of items) {
+    if (entry.type === "tool-call" && entry.item.serverId === CODRIVER_VAULT_SERVER_ID &&
+      entry.item.toolName === CODRIVER_VAULT_PATCH_NOTE_TOOL_NAME) patchCalls.set(entry.item.id, entry.item);
+  }
+  const paired = new Map();
+  for (const entry of items) {
+    if (entry.type !== "proposal") continue;
+    const tool = patchCalls.get(entry.item.originToolCallId);
+    if (tool && (!tool.patchProposalId || tool.patchProposalId === entry.item.id) && !paired.has(tool.id)) {
+      paired.set(tool.id, entry);
+    }
+  }
+  if (!paired.size) return items;
+  return items.flatMap((entry) => {
+    if (entry.type === "tool-call" && paired.has(entry.item.id)) {
+      const proposal = paired.get(entry.item.id);
+      return [{ ...proposal, toolCall: entry.item, item: { ...proposal.item, activityTurnId: entry.item.activityTurnId } }];
+    }
+    if (entry.type === "proposal" && paired.get(entry.item.originToolCallId) === entry) return [];
+    return [entry];
+  });
+}
+
+function getMcpToolCallIcon(call) {
+  const writesNote = [
+    CODRIVER_VAULT_CREATE_NOTE_TOOL_NAME,
+    CODRIVER_VAULT_APPEND_NOTE_TOOL_NAME,
+    CODRIVER_VAULT_PATCH_NOTE_TOOL_NAME
+  ].includes(call.toolName);
+  return call.serverId === CODRIVER_VAULT_SERVER_ID && writesNote ? "pencil" : "terminal";
+}
+
+function formatMarkdownCodeBlock(code, language) {
+  let fenceLength = 3;
+  for (const match of code.matchAll(/\x60+/g)) {
+    fenceLength = Math.max(fenceLength, match[0].length + 1);
+  }
+  const fence = "`".repeat(fenceLength);
+  const info = /^[^\x00-\x20\x60\x7f]+$/.test(language) ? language : "";
+  const closingLineBreak = code && !code.endsWith("\n") ? "\n" : "";
+  return `${fence}${info}\n${code}${closingLineBreak}${fence}`;
 }
 
 function shouldRenderMarkdownMessage(message) {
@@ -3898,13 +4276,15 @@ function formatAttachmentMeta(attachment) {
   return parts.join(" - ");
 }
 
-function isMcpToolCallInteractiveTarget(target, card) {
-  if (!(target instanceof Element)) {
-    return false;
-  }
+function isActivityPreview(message) {
+  return ["loading", "streaming"].includes(message.status) && Boolean(message.activityCommentaryPreview?.text);
+}
 
-  const interactive = target.closest("button,input,label,summary,details,a,textarea,select");
-  return Boolean(interactive && card.contains(interactive));
+function shouldRenderActivityAnswer(message) {
+  if (message.status !== "loading") return true;
+  return Boolean(message.content || message.reasoningBlocks?.length || message.maxToolsWarning ||
+    message.mcpLimitWarning || message.contextBudgetWarning || message.requestStatusText ||
+    (!isActivityPreview(message) && !message.webSearchActivity));
 }
 
 function formatTokenValue(value, fallbackEstimate = null, incomplete = false) {
@@ -3961,7 +4341,7 @@ function getMcpToolCallStatusLabel(status) {
   }
 
   if (status === "queued") {
-    return "queued";
+    return "Queued";
   }
 
   if (status === "running") {
@@ -3991,24 +4371,19 @@ function getMcpToolCallStatusLabel(status) {
   return "Tool call";
 }
 
-function getMcpToolCallStatusIcon(status) {
-  if (status === "complete") {
-    return "circle-check";
-  }
+function formatMcpArgumentPreview(value, full) {
+  if (full.length <= MCP_ARGUMENT_PREVIEW_LIMIT) return full;
+  if (Array.isArray(value)) return "[...]";
+  if (typeof value !== "string") return "{...}";
 
-  if (status === "rejected") {
-    return "circle-x";
+  let remaining = MCP_ARGUMENT_PREVIEW_LIMIT - '"..."'.length;
+  let preview = "";
+  for (const character of value) {
+    remaining -= JSON.stringify(character).length - 2;
+    if (remaining < 0) break;
+    preview += character;
   }
-
-  if (status === "cancelled") {
-    return "ban";
-  }
-
-  if (status === "error") {
-    return "circle-alert";
-  }
-
-  return "clock-3";
+  return JSON.stringify(`${preview}...`);
 }
 
 function getDeleteRecoveryStatusLabel(status) {
@@ -4038,14 +4413,6 @@ function getMcpToolApproveButtonLabel(toolCall) {
     return "Send audio";
   }
   return "Approve";
-}
-
-function formatJsonValue(value) {
-  try {
-    return JSON.stringify(value ?? {}, null, 2);
-  } catch {
-    return String(value ?? "");
-  }
 }
 
 function readFiniteNumber(value, fallback = 0) {

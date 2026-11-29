@@ -176,6 +176,8 @@ class GeminiClient {
       providerContext,
       continuationMessages: options.continuationMessages,
       toolResults: options.toolResults,
+      thinkingLevel: options.thinkingLevel,
+      legacyThinkingLevel: options.legacyThinkingLevel,
       groundedCustomToolsRequested
     });
     const nativeTools = mapped.nativeTools;
@@ -595,6 +597,15 @@ class GeminiClient {
   }
 
   createGenerateContentRequest(messages, nativeTools = [], model = "", enableGoogleSearch = this.enableGoogleSearch, options = {}) {
+    let generationConfig = this.generationConfig;
+    if (options.thinkingLevel) {
+      generationConfig = { ...generationConfig, thinkingConfig: { thinkingLevel: options.thinkingLevel } };
+    } else if (options.legacyThinkingLevel) {
+      generationConfig = {
+        ...generationConfig,
+        thinkingConfig: { ...generationConfig.thinkingConfig, thinkingLevel: options.legacyThinkingLevel }
+      };
+    }
     const context = options.providerContext
       ? normalizeGeminiGroundedToolContext(options.providerContext)
       : null;
@@ -630,8 +641,8 @@ class GeminiClient {
       if (context.systemInstruction) {
         request.systemInstruction = cloneJson(context.systemInstruction);
       }
-      if (Object.keys(this.generationConfig).length > 0) {
-        request.generationConfig = this.generationConfig;
+      if (Object.keys(generationConfig).length > 0) {
+        request.generationConfig = generationConfig;
       }
       applyGeminiTools(request, retainedNativeTools, true, {
         groundedCustomToolsActive: true,
@@ -676,8 +687,8 @@ class GeminiClient {
       };
     }
 
-    if (Object.keys(this.generationConfig).length > 0) {
-      request.generationConfig = this.generationConfig;
+    if (Object.keys(generationConfig).length > 0) {
+      request.generationConfig = generationConfig;
     }
 
     const groundedCustomToolsActive = options.groundedCustomToolsRequested === true && nativeTools.length > 0;

@@ -39,3 +39,16 @@ The first-party PDF bridge explicitly disables eval support and worker fetching 
 - Vendored files: src/vendor/jsdiff/structuredPatch.js and src/vendor/jsdiff/LICENSE
 
 CoDriver retains an adapted minimal CommonJS subset, not a byte-identical upstream distribution. Its line tokenizer and equality options derive from src/diff/line.ts; the bounded Myers algorithm and component construction derive from src/diff/base.ts; structuredPatch hunk construction derives from src/patch/create.ts. The local diffTokenArrays entry point reuses the algorithm for inline text tokens and joins component values as strings. TypeScript types, class scaffolding, unused diff modes, patch parsing/application and patch formatting are omitted. The retained full BSD-3-Clause license is included in the generated main.js bundle. Upstream 9.0.0 parity checks cover the integration's structuredPatch outputs; existing proposal tests cover inline and unified rendering and bounded fallback behavior.
+
+## Obsidian Skills
+
+- Project: obsidianmd/obsidian-skills
+- Source: https://github.com/obsidianmd/obsidian-skills/tree/9c9560a870fd490b0e1a847f2c8401a50e2d931d
+- Commit: 9c9560a870fd490b0e1a847f2c8401a50e2d931d
+- License: MIT, Copyright (c) 2026 Steph Ango (@kepano)
+- Upstream paths under `plugins/obsidian/skills/`:
+  - `json-canvas/SKILL.md` and `json-canvas/references/EXAMPLES.md`
+  - `obsidian-bases/SKILL.md` and `obsidian-bases/references/FUNCTIONS_REFERENCE.md`
+  - `obsidian-markdown/SKILL.md` (reviewed for the core wikilink guidance)
+
+CoDriver adapts the Canvas workflow for approved vault operations and the Bases workflow for drafting and reviewing supplied YAML. The local example and function references accompany those adapted templates. The full notice is retained in `src/skills/builtin/upstreamLicense.js` and the generated runtime.

@@ -13,7 +13,10 @@ const { parseModelResponseForMcpToolCalls } = require("./McpToolCallParser");
 const { createPendingPatchProposal } = require("./ChangeApproval");
 const { capturePatchWorkList } = require("./PatchWorkList");
 const { createCoreSystemPrompt } = require("./CorePrompt");
-const { getBuiltinSkill } = require("../skills/BuiltinSkills");
+const { WEB_SEARCH_ACTIVITIES, normalizeWebSearch } = require("./WebSearchCitations");
+const { ChatGptResponsesProvider, getChatGptResponseFailure, CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_PROVIDER_NAME } = require("../providers/chatgpt/ChatGptResponsesProvider");
+const { isIdentityLabel } = require("../providers/chatgpt/ChatGptOAuth");
+const { getBuiltinSkill, getRenamedBuiltinSkill } = require("../skills/BuiltinSkills");
 const {
   GEMINI_PROVIDER_TYPE,
   MCP_HTTP_TRANSPORT,
@@ -94,6 +97,9 @@ const COMMAND_CONTEXT = Symbol("command-context");
 const EMBEDDED_COMMAND_CHARACTERS = Symbol("embedded-command-characters");
 const NORMAL_SESSION_MODE = "normal";
 const COMMAND_ACTION_SESSION_MODE = "command-action";
+const CHATGPT_CHAT_SELECTION_KEY = "codriver-chatgpt-selection-v1";
+const CHATGPT_CATALOG_KEY = "codriver-chatgpt-catalog-v1";
+const MAX_CACHED_CHATGPT_MODELS = 512;
 const MAX_MODEL_ROUTED_SKILLS = 3;
 const MAX_SESSION_SKILL_EXCLUSIONS = 1000;
 const MAX_ATTACHMENT_COUNT = 8;
@@ -104,7 +110,6 @@ const MAX_MCP_TOOL_RESULT_CHARS_SETTING = 240000;
 const MAX_RECENT_MCP_TOOL_ARGUMENT_CONTEXT_CHARS = 2000;
 const COMMAND_CONTEXT_WARNING_CHARS = 12000;
 const MAX_CONTINUATION_ASSISTANT_CONTEXT_CHARS = 2000;
-const MAX_NOTE_CHANGE_CLARIFICATION_CHARS = 600;
 const MAX_MCP_TOOL_DESCRIPTION_CHARS = 360;
 const MAX_MCP_TOOL_SCHEMA_CHARS = 900;
 const MAX_MCP_DIAGNOSTIC_SERVERS = 64;
@@ -183,6 +188,37 @@ function createId(prefix) {
 function normalizeChatSessionId(value) {
   const sessionId = typeof value === "string" ? value.trim() : "";
   return /^[A-Za-z0-9._-]{1,160}$/.test(sessionId) ? sessionId : "";
+}
+
+function normalizeChatGptSelection(value) {
+  return Object.freeze({
+    accountId: normalizeChatSessionId(value?.accountId),
+    model: typeof value?.model === "string" && /^[\x21-\x7e]{1,200}$/.test(value.model) ? value.model : ""
+  });
+}
+
+function findChatGptCatalogModel(view, accountId, model) {
+  return view?.catalogLoaded && view.accountId === accountId ? view.models?.find((entry) => entry.slug === model) : undefined;
+}
+
+function getActiveChatGptPlanAccountId(view) {
+  return view?.available && view.accounts?.some((entry) => entry.id === view.accountId && entry.status === "plan")
+    ? normalizeChatSessionId(view.accountId) : "";
+}
+
+function normalizeChatGptDisplayModels(entries) {
+  const models = new Map();
+  for (const entry of Array.isArray(entries) ? entries.slice(0, MAX_CACHED_CHATGPT_MODELS) : []) {
+    if (typeof entry?.slug === "string" && /^[\x21-\x7e]{1,200}$/.test(entry.slug) &&
+      isIdentityLabel(entry.name, 200) && entry.name.trim() && !models.has(entry.slug)) {
+      models.set(entry.slug, { slug: entry.slug, name: entry.name });
+    }
+  }
+  return [...models.values()];
+}
+
+function getChatGptModelLabelKey({ accountId, model }) {
+  return `codriver-chatgpt-model-label-v1:${JSON.stringify([accountId, model])}`;
 }
 
 function normalizeActiveNoteVaultPath(value) {
@@ -278,7 +314,7 @@ function createPendingAttachment(file) {
   const metadata = getAttachmentFileMetadata(file);
   return {
     id: createId("attachment"),
-    name: metadata.name || "Untitled file",
+    name: normalizeAttachmentName(metadata.name),
     extension: metadata.extension,
     mimeType: metadata.mimeType,
     size: metadata.size,
@@ -295,6 +331,11 @@ function createPendingAttachment(file) {
   };
 }
 
+function normalizeAttachmentName(value) {
+  const name = typeof value === "string" ? value.split(/[\\/]/).at(-1).trim() : "";
+  return Array.from(name || "Untitled file").slice(0, 256).join("");
+}
+
 function serializeMessage(message) {
   const expiredMcpWarning = message.mcpLimitWarning?.status === "pending" || message.maxToolsWarning?.status === "pending";
   return {
@@ -303,7 +344,14 @@ function serializeMessage(message) {
     author: message.author,
     time: message.time,
     status: expiredMcpWarning ? "error" : message.status,
-    content: expiredMcpWarning ? "This MCP limit warning expired when the session was saved. Send a new request." : message.content,
+    content: expiredMcpWarning ? "This MCP limit warning expired when the session was saved. Send a new request."
+      : message.discardPartialResponse && message.status !== "complete" ? "" : message.content,
+    ...(message.role === "assistant" && message.status === "complete" && message.webSearch
+      ? { webSearch: normalizeWebSearch(message.webSearch, message.content) } : {}),
+    activityTurnId: message.activityTurnId,
+    activityIntermediate: message.activityIntermediate === true || undefined,
+    activityCommentary: message.status === "complete" ? message.activityCommentary : undefined,
+    hostedSearchPerformed: message.status === "complete" && message.hostedSearchPerformed === true || undefined,
     commandName: typeof message.commandName === "string" ? message.commandName : undefined,
     createdAt: message.createdAt,
     sendToProvider: message.sendToProvider,
@@ -348,18 +396,11 @@ function serializeProposal(proposal) {
 function serializeAttachment(attachment) {
   return {
     id: attachment.id,
-    name: attachment.name,
-    extension: attachment.extension,
-    mimeType: attachment.mimeType,
-    size: attachment.size,
-    status: attachment.status === "complete" ? "metadata" : attachment.status,
-    time: attachment.time,
+    name: normalizeAttachmentName(attachment.name),
+    extension: /^[a-z0-9]{1,16}$/.test(attachment.extension) ? attachment.extension : "",
+    kind: isAttachmentKind(attachment.kind) ? attachment.kind : "unknown",
+    messageId: typeof attachment.messageId === "string" && attachment.messageId.length <= 128 ? attachment.messageId : "",
     createdAt: attachment.createdAt,
-    error: attachment.error,
-    truncated: attachment.truncated,
-    characterCount: attachment.characterCount,
-    details: attachment.details,
-    kind: attachment.kind
   };
 }
 
@@ -370,7 +411,8 @@ function serializeRequestInfo(info) {
 function serializeAttachmentForDisplay(attachment) {
   return {
     id: attachment.id,
-    name: attachment.name,
+    messageId: attachment.messageId,
+    name: normalizeAttachmentName(attachment.name),
     extension: attachment.extension,
     mimeType: attachment.mimeType,
     size: attachment.size,
@@ -403,6 +445,8 @@ function serializeMcpToolCallForDisplay(toolCall) {
     groupIndex: toolCall.groupIndex,
     groupSize: toolCall.groupSize,
     requestInfoId: toolCall.requestInfoId,
+    activityTurnId: toolCall.activityTurnId,
+    activityResponseId: toolCall.activityResponseId,
     requestNoteChangeRequested: typeof toolCall.requestNoteChangeRequested === "boolean"
       ? toolCall.requestNoteChangeRequested
       : null,
@@ -422,28 +466,29 @@ function serializeMcpToolCallForDisplay(toolCall) {
   };
 }
 
-function serializeMcpToolCallForSession(toolCall) {
+function serializeMcpToolCallForSession(toolCall, omitNativeData) {
   if (isDirectApiToolCall(toolCall)) {
     return {
       id: toolCall.id, serverId: toolCall.serverId, serverName: toolCall.serverName,
       toolName: toolCall.toolName, toolTitle: toolCall.toolTitle,
       arguments: {}, status: ["complete", "error"].includes(toolCall.status) ? toolCall.status : "cancelled", time: toolCall.time, createdAt: toolCall.createdAt,
-      error: toolCall.status === "complete" ? "" : "API request context is not stored. Send a new request.", requiresLiveChain: true, automaticPermissionReadonly: true
+      error: toolCall.status === "complete" ? "" : "API request context is not stored. Send a new request.", requiresLiveChain: true, automaticPermissionReadonly: true,
+      activityTurnId: toolCall.activityTurnId, activityResponseId: toolCall.activityResponseId
     };
   }
   const createNoteToolCall = isCodriverVaultCreateNoteToolCall(toolCall);
   const deleteNoteToolCall = isCodriverVaultDeleteNoteToolCall(toolCall);
   const patchNoteToolCall = isCodriverVaultPatchNoteToolCall(toolCall);
   const audioTranscriptionToolCall = isCodriverVaultTranscribeAudioToolCall(toolCall);
-  const approvalExpired = (createNoteToolCall || deleteNoteToolCall || audioTranscriptionToolCall) &&
-    (toolCall.status === "pending" || toolCall.status === "queued");
+  const approvalExpired = (omitNativeData || createNoteToolCall || deleteNoteToolCall || audioTranscriptionToolCall) &&
+    (toolCall.status === "pending" || toolCall.status === "queued" || (omitNativeData && toolCall.status === "running"));
   return {
     id: toolCall.id,
     serverId: toolCall.serverId,
     serverName: toolCall.serverName,
     toolName: toolCall.toolName,
     toolTitle: toolCall.toolTitle,
-    arguments: createNoteToolCall
+    arguments: omitNativeData ? {} : createNoteToolCall
       ? createCreateNoteSessionArguments(toolCall)
       : patchNoteToolCall
         ? createPatchNoteSessionArguments(toolCall)
@@ -456,16 +501,19 @@ function serializeMcpToolCallForSession(toolCall) {
     error: toolCall.status === "output-review"
       ? "MCP output review expired when the session was saved. Request the result again."
       : approvalExpired
-      ? (deleteNoteToolCall
+      ? (omitNativeData ? "The original tool request is no longer available. Send a new request."
+        : deleteNoteToolCall
           ? "Delete note approval expired after session restore. Prepare the delete request again."
           : (audioTranscriptionToolCall
               ? "Audio transcription approval expired after session restore. Request the transcription again."
               : "Create note approval expired because note content is not stored in session history."))
-      : toolCall.error,
+      : omitNativeData && toolCall.error ? "Tool call ended. Its request context is not stored." : toolCall.error,
     groupId: toolCall.groupId,
     groupIndex: toolCall.groupIndex,
     groupSize: toolCall.groupSize,
     requestInfoId: toolCall.requestInfoId,
+    activityTurnId: toolCall.activityTurnId,
+    activityResponseId: toolCall.activityResponseId,
     requestSkillIds: Array.isArray(toolCall.requestSkillIds) ? [...toolCall.requestSkillIds] : null,
     requestNoteChangeRequested: typeof toolCall.requestNoteChangeRequested === "boolean"
       ? toolCall.requestNoteChangeRequested
@@ -478,10 +526,10 @@ function serializeMcpToolCallForSession(toolCall) {
     requiresLiveChain: toolCall.requiresLiveChain === true,
     patchAppliedAutomatically: toolCall.patchAppliedAutomatically === true,
     automaticPermissionReadonly: isDirectApiToolCall(toolCall) || toolCall.automaticPermissionReadonly === true,
-    createNoteReview: serializeCreateNoteReview(toolCall.createNoteReview, true),
-    moveFileReview: serializeFileMoveReview(toolCall.moveFileReview),
-    audioTranscriptionReview: serializeAudioTranscriptionReview(toolCall.audioTranscriptionReview),
-    deleteNoteReview: serializeDeleteNoteReview(toolCall.deleteNoteReview),
+    createNoteReview: omitNativeData ? null : serializeCreateNoteReview(toolCall.createNoteReview, true),
+    moveFileReview: omitNativeData ? null : serializeFileMoveReview(toolCall.moveFileReview),
+    audioTranscriptionReview: omitNativeData ? null : serializeAudioTranscriptionReview(toolCall.audioTranscriptionReview),
+    deleteNoteReview: omitNativeData ? null : serializeDeleteNoteReview(toolCall.deleteNoteReview),
     deleteRecovery: serializeDeleteRecovery(toolCall.deleteRecovery)
   };
 }
@@ -1068,6 +1116,13 @@ function deserializeMessage(message) {
     time: typeof message.time === "string" ? message.time : currentTimeLabel(),
     status: typeof message.status === "string" ? message.status : "complete",
     content: message.content,
+    ...(role === "assistant" && message.status === "complete" && message.webSearch
+      ? { webSearch: normalizeWebSearch(message.webSearch, message.content) } : {}),
+    activityTurnId: role === "assistant" ? readActivityId(message.activityTurnId) : undefined,
+    activityIntermediate: role === "assistant" && message.activityIntermediate === true,
+    activityCommentary: role === "assistant" && message.status === "complete"
+      ? normalizeActivityCommentary(message.activityCommentary) : undefined,
+    hostedSearchPerformed: role === "assistant" && message.status === "complete" && message.hostedSearchPerformed === true,
     commandName: typeof message.commandName === "string" ? message.commandName : undefined,
     createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now(),
     sendToProvider: message.sendToProvider === false ? false : undefined,
@@ -1082,6 +1137,25 @@ function deserializeMessage(message) {
     requestStatusText: typeof message.requestStatusText === "string" ? message.requestStatusText : "",
     requestError: typeof message.requestError === "string" ? message.requestError : ""
   };
+}
+
+function readActivityId(value) {
+  return typeof value === "string" && value.length <= 128 ? value : undefined;
+}
+
+function normalizeActivityCommentary(value) {
+  if (!Array.isArray(value)) return undefined;
+  let remaining = 64 * 1024;
+  const result = [];
+  for (const item of value.slice(0, 32)) {
+    if (typeof item !== "string") continue;
+    const text = item.slice(0, remaining).trim();
+    if (!text) continue;
+    result.push(text);
+    remaining -= text.length;
+    if (!remaining) break;
+  }
+  return result.length ? result : undefined;
 }
 
 function normalizeReasoningBlocks(blocks) {
@@ -1145,17 +1219,19 @@ function deserializeAttachment(attachment) {
 
   return {
     id: typeof attachment.id === "string" ? attachment.id : createId("attachment"),
-    name: attachment.name,
-    extension: typeof attachment.extension === "string" ? attachment.extension : "",
+    name: normalizeAttachmentName(attachment.name),
+    extension: typeof attachment.extension === "string" && /^[a-z0-9]{1,16}$/.test(attachment.extension)
+      ? attachment.extension : "",
+    messageId: typeof attachment.messageId === "string" && attachment.messageId.length <= 128 ? attachment.messageId : "",
     mimeType: typeof attachment.mimeType === "string" ? attachment.mimeType : "",
     size: typeof attachment.size === "number" ? attachment.size : 0,
-    status: isAttachmentStatus(attachment.status) ? attachment.status : "metadata",
+    status: "metadata",
     time: typeof attachment.time === "string" ? attachment.time : currentTimeLabel(),
     createdAt: typeof attachment.createdAt === "number" ? attachment.createdAt : Date.now(),
-    error: typeof attachment.error === "string" ? attachment.error : "",
-    truncated: Boolean(attachment.truncated),
-    characterCount: typeof attachment.characterCount === "number" ? attachment.characterCount : 0,
-    details: isPlainObject(attachment.details) ? attachment.details : {},
+    error: "",
+    truncated: false,
+    characterCount: 0,
+    details: {},
     kind: isAttachmentKind(attachment.kind) ? attachment.kind : "unknown",
     text: ""
   };
@@ -1182,6 +1258,8 @@ function deserializeMcpToolCall(toolCall) {
     groupIndex: typeof toolCall.groupIndex === "number" ? toolCall.groupIndex : 0,
     groupSize: typeof toolCall.groupSize === "number" ? toolCall.groupSize : 1,
     requestInfoId: typeof toolCall.requestInfoId === "string" ? toolCall.requestInfoId : "",
+    activityTurnId: readActivityId(toolCall.activityTurnId),
+    activityResponseId: readActivityId(toolCall.activityResponseId),
     requestSkillIds: Array.isArray(toolCall.requestSkillIds)
       ? toolCall.requestSkillIds.filter((skillId) => typeof skillId === "string")
       : null,
@@ -1202,10 +1280,6 @@ function deserializeMcpToolCall(toolCall) {
     deleteNoteReview: serializeDeleteNoteReview(toolCall.deleteNoteReview),
     deleteRecovery: serializeDeleteRecovery(toolCall.deleteRecovery)
   };
-}
-
-function isAttachmentStatus(status) {
-  return status === "pending" || status === "complete" || status === "error" || status === "metadata";
 }
 
 function isAttachmentKind(kind) {
@@ -1371,6 +1445,12 @@ class ChatController {
     this.currentSessionPath = null;
     this.sessionTitle = "";
     this.currentSessionId = createId("session");
+    this.localChatPreferences = new Map();
+    const initialChatGptSelection = this.runtimeSupport.initialChatGptSelection;
+    this.chatGptSelection = this.isCommandActionSession() && initialChatGptSelection
+      ? normalizeChatGptSelection(initialChatGptSelection) : this.getPreferredChatGptSelection();
+    this.chatGptModelLoad = null;
+    this.explicitMcpServerIds = new Set();
     this.syncDiagnosticSessionId();
     this.stateChangeHandler = null;
     this.runningMcpToolExecutions = new Map();
@@ -1421,17 +1501,148 @@ class ChatController {
   }
 
   getModelChoices() {
-    return this.getProviders()
+    const choices = this.getProviders()
       .map((provider) => ({
         providerId: provider.id,
         providerName: provider.name,
         models: getVisibleProviderModels(provider)
       }))
       .filter((provider) => provider.models.length > 0);
+    const view = this.runtimeSupport.getChatGptConnection?.()?.getView();
+    const accountId = getActiveChatGptPlanAccountId(view);
+    const models = accountId ? this.getChatGptDisplayModels(view) : [];
+    if (models.length) {
+      choices.push({ providerId: CHATGPT_PLAN_PROVIDER_ID, providerName: CHATGPT_PLAN_PROVIDER_NAME,
+        accountId, models: models.map(({ slug }) => slug),
+        modelLabels: Object.fromEntries(models.map(({ slug, name }) => [slug, name])) });
+    }
+    return choices;
   }
 
   getSelectedProviderId() {
-    return this.settings.selectedProviderId;
+    return this.chatGptSelection ? CHATGPT_PLAN_PROVIDER_ID : this.settings.selectedProviderId;
+  }
+
+  canReloadChatGptModelChoices(view = this.runtimeSupport.getChatGptConnection?.()?.getView()) {
+    if (this.sending) return false;
+    return Boolean(getActiveChatGptPlanAccountId(view) && !view.catalogLoaded);
+  }
+
+  getChatGptModelCatalogAction() {
+    const view = this.runtimeSupport.getChatGptConnection?.()?.getView();
+    if (!this.canReloadChatGptModelChoices(view) || this.getChatGptDisplayModels(view).length) return "";
+    return this.chatGptModelLoad?.accountId === view.accountId ? "loading" : "retry";
+  }
+
+  async reloadChatGptModelChoices() {
+    const connection = this.runtimeSupport.getChatGptConnection?.();
+    const view = connection?.getView();
+    const accountId = getActiveChatGptPlanAccountId(view);
+    if (this.chatGptModelLoad?.accountId === accountId) return this.chatGptModelLoad.promise;
+    if (this.chatGptModelLoad || !this.canReloadChatGptModelChoices(view)) return;
+    const load = { accountId };
+    this.chatGptModelLoad = load;
+    load.promise = connection.loadModels(undefined, accountId).finally(() => {
+      if (this.chatGptModelLoad === load) this.chatGptModelLoad = null;
+      this.handleChatGptConnectionChange("catalog");
+    });
+    void this.notifyStateChanged({ type: "chatgpt-model-catalog" });
+    return load.promise;
+  }
+
+  async preloadChatGptModels() {
+    try {
+      await this.reloadChatGptModelChoices();
+    } catch {
+      // Retain cached labels and offer a manual retry.
+    }
+  }
+
+  getCachedChatGptCatalog() {
+    try {
+      const raw = this.getLocalChatPreferenceStorage().get(CHATGPT_CATALOG_KEY);
+      if (typeof raw !== "string" || raw.length > 512 * 1024) return null;
+      const data = JSON.parse(raw);
+      const accountId = normalizeChatSessionId(data?.accountId);
+      return accountId ? { accountId, models: normalizeChatGptDisplayModels(data.models) } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getChatGptDisplayModels(view) {
+    if (view.catalogLoaded) return view.models;
+    const cached = this.getCachedChatGptCatalog();
+    return cached?.accountId === view.accountId ? cached.models : [];
+  }
+
+  saveChatGptDisplayCatalog(view) {
+    if (!view?.available) return;
+    const accountId = getActiveChatGptPlanAccountId(view);
+    const cached = this.getCachedChatGptCatalog();
+    const next = accountId && view.catalogLoaded
+      ? { accountId, models: normalizeChatGptDisplayModels(view.models) }
+      : (cached?.accountId === accountId ? cached : null);
+    if (JSON.stringify(cached) === JSON.stringify(next)) return;
+    try {
+      this.getLocalChatPreferenceStorage().set(CHATGPT_CATALOG_KEY, JSON.stringify(next));
+    } catch {
+      // Display metadata is optional.
+    }
+  }
+
+  handleChatGptConnectionChange(kind) {
+    const connection = this.runtimeSupport.getChatGptConnection?.();
+    const view = connection?.getView();
+    this.saveChatGptDisplayCatalog(view);
+    this.rememberSelectedChatGptModelLabel(view);
+    if (this.chatGptSelection) this.voiceInput.revalidate();
+    void this.notifyStateChanged(kind === "catalog" ? { type: "chatgpt-model-catalog" } : null);
+  }
+
+  getChatGptPlanState() {
+    const selection = this.chatGptSelection;
+    if (!selection) return null;
+    const view = this.runtimeSupport.getChatGptConnection?.()?.getView();
+    const account = view?.accounts?.find((entry) => entry.id === selection.accountId);
+    const model = findChatGptCatalogModel(view, selection.accountId, selection.model);
+    let problem = "";
+    if (!view?.available) problem = view?.problem || "ChatGPT plan chat is unavailable on this device.";
+    else if (!account || view.accountId !== selection.accountId || account.status !== "plan") {
+      problem = "Reconnect and select the ChatGPT account used by this session.";
+    } else if (!selection.model || (view.catalogLoaded && !model)) {
+      problem = "Choose an available ChatGPT model for this session.";
+    }
+    const cachedModel = !problem && !view.catalogLoaded
+      ? this.getChatGptDisplayModels(view).find((entry) => entry.slug === selection.model) : null;
+    return { ...selection, modelLabel: model?.name || cachedModel?.name || this.getCachedChatGptModelLabel(selection) || "ChatGPT", problem };
+  }
+
+  getCachedChatGptModelLabel(selection) {
+    try {
+      const label = this.getLocalChatPreferenceStorage().get(getChatGptModelLabelKey(selection));
+      return isIdentityLabel(label, 200) ? label.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
+  rememberSelectedChatGptModelLabel(view) {
+    const selection = this.chatGptSelection;
+    if (!selection) return;
+    const catalog = view ?? this.runtimeSupport.getChatGptConnection?.()?.getView();
+    const model = findChatGptCatalogModel(catalog, selection.accountId, selection.model);
+    if (!model?.name || model.name === this.getCachedChatGptModelLabel(selection)) return;
+    try {
+      this.getLocalChatPreferenceStorage().set(getChatGptModelLabelKey(selection), model.name);
+    } catch {
+      // Display-name persistence must not affect the selected destination.
+    }
+  }
+
+  hasConversationHistory() {
+    return this.messages.some((message) => message.sendToProvider !== false &&
+      (message.role === "user" || (message.role === "assistant" && message.status === "complete")));
   }
 
   getAudioAttachmentProcessingConfiguration(selectionOverride = null) {
@@ -1519,6 +1730,7 @@ class ChatController {
       })[error?.code] || "Provider credentials are unavailable. Review Settings > Providers.";
     }
     if (!providerIsCurrent) configuration.error ||= "The provider configuration changed. Review Settings > Providers.";
+    configuration.error ||= this.getChatGptPlanState()?.problem || "";
     const available = enabled && !configuration.error && !this.isCommandActionSession() && providerIsCurrent && credentialsAvailable;
     return {
       ...configuration,
@@ -1528,6 +1740,7 @@ class ChatController {
       timeoutMs: voiceInput.timeoutSeconds * 1000,
       speechThresholdDbfs: voiceInput.speechThresholdDbfs,
       binding: JSON.stringify([this.currentSessionId, this.voiceSessionRevision, enabled,
+        this.chatGptSelection,
         configuration.providerId, configuration.model, configuration.endpoint, configuration.authenticationPath,
         providerBinding, voiceInput.timeoutSeconds, voiceInput.speechThresholdDbfs])
     };
@@ -1543,7 +1756,7 @@ class ChatController {
   }
 
   startVoiceInput() {
-    if (this.isSending() || this.isCommandActionSession()) return Promise.resolve(false);
+    if (this.isSending() || this.isCommandActionSession() || this.getChatGptPlanState()?.problem) return Promise.resolve(false);
     return this.voiceInput.start();
   }
 
@@ -1555,28 +1768,115 @@ class ChatController {
     this.voiceInput.cancel();
   }
 
-  async selectProvider(providerId) {
-    this.settings.selectedProviderId = providerId;
-    const provider = this.providerRegistry.get(providerId);
-    const models = getVisibleProviderModels(provider);
-    this.settings.selectedModelId = getPreferredModelForProvider(provider, models);
-    await this.persistSettings();
+  getSelectedModelLabel() {
+    return this.getChatGptPlanState()?.modelLabel || this.getSelectedModelId() || "No model selected";
   }
 
-  getSelectedModelLabel() {
-    return this.getSelectedModelId() || "No model selected";
+  getSelectedProvider() {
+    if (this.chatGptSelection) return new ChatGptResponsesProvider(this.runtimeSupport.getChatGptConnection?.(), this.chatGptSelection);
+    return this.settings.selectedProviderId
+      ? this.providerRegistry.get(this.settings.selectedProviderId)
+      : this.providerRegistry.first();
+  }
+
+  getRequestProvider(providerId) {
+    if (providerId === CHATGPT_PLAN_PROVIDER_ID) return this.chatGptSelection ? this.getSelectedProvider() : null;
+    return providerId ? this.providerRegistry.get(providerId) : this.providerRegistry.first();
   }
 
   getSelectedModelId() {
-    const provider = this.settings.selectedProviderId
-      ? this.providerRegistry.get(this.settings.selectedProviderId)
-      : this.providerRegistry.first();
+    if (this.chatGptSelection) return this.chatGptSelection.model;
+    const provider = this.getSelectedProvider();
     const visibleModels = getVisibleProviderModels(provider);
     if (this.settings.selectedModelId && visibleModels.includes(this.settings.selectedModelId)) {
       return this.settings.selectedModelId;
     }
 
     return getPreferredModelForProvider(provider, visibleModels);
+  }
+
+  getChatReasoningEffort(provider = this.getSelectedProvider(), model = this.getSelectedModelId()) {
+    const options = provider?.getReasoningEffortOptions?.(model) ?? [];
+    const providerId = provider?.id ?? "";
+    if (!options.length) return { providerId, model, options, value: "" };
+    const accountId = provider.type === CHATGPT_PLAN_PROVIDER_ID ? provider.selection.accountId : "";
+    const key = `codriver-effort-v1:${JSON.stringify([provider.type, providerId, accountId, model])}`;
+    let saved;
+    try {
+      saved = this.getLocalChatPreferenceStorage().get(key);
+    } catch {
+      // An unavailable local store does not block model selection or chat.
+    }
+    const legacy = provider.getLegacyReasoningEffort?.(model);
+    const value = [saved, legacy, options[0]].find((candidate) => options.includes(candidate));
+    return { providerId, model, options, value, key };
+  }
+
+  setChatReasoningEffort(value, key) {
+    const current = this.getChatReasoningEffort();
+    if (key !== current.key || !current.options.includes(value)) return false;
+    try {
+      this.getLocalChatPreferenceStorage().set(current.key, value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getLocalChatPreferenceStorage() {
+    const { app } = this;
+    if (typeof app.loadLocalStorage === "function" && typeof app.saveLocalStorage === "function") {
+      return { get: (key) => app.loadLocalStorage(key), set: (key, value) => app.saveLocalStorage(key, value) };
+    }
+    // Older Obsidian versions do not expose the vault-scoped local storage methods.
+    const vaultKey = app.vault.adapter?.getBasePath?.() || app.vault.getName?.();
+    const storage = vaultKey && globalThis.window?.localStorage;
+    if (!storage) return this.localChatPreferences;
+    const scopedKey = (key) => `${vaultKey}:${key}`;
+    return { get: (key) => storage.getItem(scopedKey(key)), set: (key, value) => storage.setItem(scopedKey(key), value) };
+  }
+
+  getPreferredChatGptSelection() {
+    if (this.isCommandActionSession()) return null;
+    try {
+      const stored = this.getLocalChatPreferenceStorage().get(CHATGPT_CHAT_SELECTION_KEY);
+      const value = typeof stored === "string" && stored.length <= 512 ? JSON.parse(stored) : null;
+      return value && typeof value === "object" ? normalizeChatGptSelection(value) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getAvailableChatGptSelection(modelId, accountId) {
+    const view = this.runtimeSupport.getChatGptConnection?.()?.getView();
+    if (!accountId || getActiveChatGptPlanAccountId(view) !== accountId ||
+      !this.getChatGptDisplayModels(view).some((entry) => entry.slug === modelId)) return null;
+    return normalizeChatGptSelection({ accountId, model: modelId });
+  }
+
+  savePreferredChatGptSelection(selection) {
+    this.getLocalChatPreferenceStorage().set(CHATGPT_CHAT_SELECTION_KEY, JSON.stringify(selection));
+  }
+
+  async setDefaultChatGptSelection(selection) {
+    const next = selection ? this.getAvailableChatGptSelection(selection.model, selection.accountId) : null;
+    if (selection && !next) {
+      return { ok: false, message: "The ChatGPT selection is no longer available. Reload models and choose again." };
+    }
+    try {
+      this.savePreferredChatGptSelection(next);
+    } catch {
+      return { ok: false, message: "CoDriver could not save the default provider on this device." };
+    }
+    if (!this.isCommandActionSession() && !this.sending && !this.hasConversationHistory()) {
+      if (this.chatGptSelection?.accountId !== next?.accountId || this.chatGptSelection?.model !== next?.model) {
+        this.cancelVoiceInput();
+        this.chatGptSelection = next;
+        this.rememberSelectedChatGptModelLabel();
+        await this.notifyStateChanged();
+      }
+    }
+    return { ok: true };
   }
 
   getRequestInfo() {
@@ -1679,10 +1979,8 @@ class ChatController {
       };
     }
 
-    const currentProvider = action.providerId
-      ? this.providerRegistry.get(action.providerId)
-      : this.providerRegistry.first();
-    const selectedProviderId = this.settings.selectedProviderId || this.providerRegistry.first()?.id || "";
+    const currentProvider = this.getSelectedProvider();
+    const selectedProviderId = this.getSelectedProviderId() || this.providerRegistry.first()?.id || "";
     const selectedModel = this.getSelectedModelId();
     const configurationCurrent = Boolean(
       currentProvider &&
@@ -1901,7 +2199,7 @@ class ChatController {
     }
     const loadingMessage = this.messages.find((item) => item.id === action.messageId);
     const provider = action.providerId
-      ? this.providerRegistry.get(action.providerId)
+      ? this.getRequestProvider(action.providerId)
       : this.providerRegistry.first();
     const currentCatalog = this.createRequestBoundMcpCatalog(action.requestSkills, { unlimitedForRequest: true });
     const skillsCurrent = action.requestSkills.every((skill) =>
@@ -1912,7 +2210,7 @@ class ChatController {
       action.sessionId === this.currentSessionId &&
       this.getMaxMcpTools() === action.maximumTools &&
       provider &&
-      (this.settings.selectedProviderId || this.providerRegistry.first()?.id || "") === action.providerId &&
+      (this.getSelectedProviderId() || this.providerRegistry.first()?.id || "") === action.providerId &&
       this.getSelectedModelId() === action.model &&
       getProviderContinuationBinding(provider) === action.providerBinding &&
       skillsCurrent &&
@@ -2030,10 +2328,10 @@ class ChatController {
     if (action.kind === "calls" && this.getMaxAutomaticMcpToolCalls() !== action.limitValue) return false;
     if (action.kind === "output" && this.getMaxMcpToolResultChars() !== action.limitValue) return false;
     const provider = action.providerId
-      ? this.providerRegistry.get(action.providerId)
+      ? this.getRequestProvider(action.providerId)
       : this.providerRegistry.first();
     return Boolean(provider &&
-      (this.settings.selectedProviderId || this.providerRegistry.first()?.id || "") === action.providerId &&
+      (this.getSelectedProviderId() || this.providerRegistry.first()?.id || "") === action.providerId &&
       this.getSelectedModelId() === action.model &&
       getProviderContinuationBinding(provider) === action.providerBinding &&
       this.isProviderContinuationConfigurationCurrent(action.chainState, provider, action.model, []));
@@ -2121,18 +2419,50 @@ class ChatController {
     }
   }
 
-  getAvailableModels() {
-    const provider = this.settings.selectedProviderId
-      ? this.providerRegistry.get(this.settings.selectedProviderId)
-      : this.providerRegistry.first();
-
-    return getVisibleProviderModels(provider);
-  }
-
-  async selectModel(modelId, providerId = this.settings.selectedProviderId) {
+  async selectModel(modelId, providerId = this.settings.selectedProviderId, accountId) {
     if (!modelId) {
       return;
     }
+    if ((this.chatGptSelection || providerId === CHATGPT_PLAN_PROVIDER_ID) && this.sending) {
+      return { ok: false, message: "Stop the response before changing the ChatGPT plan selection." };
+    }
+    if (providerId === CHATGPT_PLAN_PROVIDER_ID) {
+      if (this.hasConversationHistory() && this.chatGptSelection?.accountId !== accountId) {
+        return { ok: false, message: "Start a new session to use a different ChatGPT account or billing mode." };
+      }
+      const selection = this.getAvailableChatGptSelection(modelId, accountId);
+      if (!selection) {
+        return { ok: false, message: "The ChatGPT selection is no longer available. Reload models and choose again." };
+      }
+      if (this.isCommandActionSession()) {
+        this.chatGptSelection = selection;
+        return;
+      }
+      try {
+        this.savePreferredChatGptSelection(selection);
+      } catch {
+        return { ok: false, message: "CoDriver could not save the ChatGPT model selection on this device." };
+      }
+      this.cancelVoiceInput();
+      this.chatGptSelection = selection;
+      const view = this.runtimeSupport.getChatGptConnection?.()?.getView();
+      this.saveChatGptDisplayCatalog(view);
+      this.rememberSelectedChatGptModelLabel(view);
+      await this.persistCurrentSession();
+      return;
+    }
+    if (this.chatGptSelection && this.hasConversationHistory()) {
+      return { ok: false, message: "Start a new session to switch from a ChatGPT plan to an API-key provider." };
+    }
+    if (!this.isCommandActionSession() && (this.chatGptSelection || this.getPreferredChatGptSelection())) {
+      try {
+        this.savePreferredChatGptSelection(null);
+      } catch {
+        return { ok: false, message: "CoDriver could not save the provider selection on this device." };
+      }
+    }
+    if (this.chatGptSelection) this.cancelVoiceInput();
+    this.chatGptSelection = null;
 
     if (providerId) {
       this.settings.selectedProviderId = providerId;
@@ -2165,6 +2495,8 @@ class ChatController {
     request.cancelled = true;
     if (request.mcpChainState?.hasPatchReview) {
       this.stopPatchChain(request.mcpChainState, "The request was cancelled. Send a new request to continue.");
+    } else if (request.mcpChainState?.chatGptMixedSearch) {
+      this.stopMcpLimitChain(request.mcpChainState, "The request was cancelled. Send a new request to continue.");
     }
     request.abortController?.abort?.();
 
@@ -2172,7 +2504,9 @@ class ChatController {
     if (loadingMessage && (loadingMessage.status === "loading" || loadingMessage.status === "streaming")) {
       loadingMessage.status = "complete";
       loadingMessage.time = currentTimeLabel();
-      loadingMessage.content = String(loadingMessage.content ?? "");
+      loadingMessage.content = loadingMessage.discardPartialResponse ? "" : String(loadingMessage.content ?? "");
+      delete loadingMessage.activityCommentaryPreview;
+      delete loadingMessage.webSearchActivity;
       loadingMessage.reasoningCollapsed = true;
       loadingMessage.reasoningStreaming = false;
       loadingMessage.requestStatusText = "Request stopped";
@@ -2205,17 +2539,32 @@ class ChatController {
   }
 
   getTimelineItems() {
+    const visibleMessages = this.messages.filter((message) => message.hidden !== true);
+    const userMessageIds = new Set(visibleMessages.filter((message) => message.role === "user").map((message) => message.id));
+    const attachmentsByMessageId = new Map();
+    const legacyAttachments = [];
+    for (const attachment of this.attachments) {
+      const display = serializeAttachmentForDisplay(attachment);
+      if (userMessageIds.has(attachment.messageId)) {
+        const group = attachmentsByMessageId.get(attachment.messageId) ?? [];
+        group.push(display);
+        attachmentsByMessageId.set(attachment.messageId, group);
+      } else {
+        legacyAttachments.push({ type: "attachment", createdAt: attachment.createdAt ?? 0, item: display });
+      }
+    }
     const messages = this.messages
       .filter((message) => message.hidden !== true)
       .map((message) => ({
         type: "message",
         createdAt: message.createdAt ?? 0,
-        item: { ...message }
+        item: { ...message, attachments: attachmentsByMessageId.get(message.id) ?? [] }
       }));
+    const toolOrigins = new Map(this.mcpToolCalls.map((toolCall) => [toolCall.id, toolCall.activityTurnId]));
     const proposals = this.changeProposals.map((proposal) => ({
       type: "proposal",
       createdAt: proposal.createdAt ?? 0,
-      item: { ...proposal }
+      item: { ...proposal, activityTurnId: toolOrigins.get(proposal.originToolCallId) }
     }));
     const toolCalls = this.mcpToolCalls.map((toolCall) => ({
       type: "tool-call",
@@ -2225,13 +2574,7 @@ class ChatController {
         executionBlockMessage: this.getPatchExecutionBlockMessage(toolCall)
       }
     }));
-    const attachments = this.attachments.map((attachment) => ({
-      type: "attachment",
-      createdAt: attachment.createdAt ?? 0,
-      item: serializeAttachmentForDisplay(attachment)
-    }));
-
-    return [...messages, ...attachments, ...proposals, ...toolCalls].sort((left, right) => left.createdAt - right.createdAt);
+    return [...messages, ...legacyAttachments, ...proposals, ...toolCalls].sort((left, right) => left.createdAt - right.createdAt);
   }
 
   deleteMessage(messageId) {
@@ -2239,6 +2582,7 @@ class ChatController {
       return { ok: false, message: "Choose an action for the pending Max tools warning first." };
     }
     this.messages = this.messages.filter((message) => message.id !== messageId);
+    this.attachments = this.attachments.filter((attachment) => attachment.messageId !== messageId);
     void this.persistCurrentSession();
   }
 
@@ -2424,7 +2768,7 @@ class ChatController {
   async extractAttachment(attachment, file) {
     try {
       const extracted = await extractAttachmentText(file);
-      attachment.name = extracted.name;
+      attachment.name = normalizeAttachmentName(extracted.name);
       attachment.extension = extracted.extension;
       attachment.mimeType = extracted.mimeType;
       attachment.size = extracted.size;
@@ -2522,11 +2866,16 @@ class ChatController {
     }
 
     const validateSelection = () => {
-      const current = this.getAudioAttachmentProcessingConfiguration({
-        providerId: configuration.providerId,
-        modelId: configuration.model
+      if (activeRequest?.signal?.aborted || (activeRequest?.isChatGptSelectionCurrent && !activeRequest.isChatGptSelectionCurrent())) {
+        throw new AudioTranscriptionError("approval-invalidated", "The ChatGPT chat selection changed before audio transcription completed.");
+      }
+      const current = this.getAudioAttachmentProcessingConfiguration(activeRequest?.isChatGptSelectionCurrent ? null : {
+        providerId: configuration.providerId, modelId: configuration.model
       });
       if (current.error) throw new AudioTranscriptionError("transcription-not-configured", current.error);
+      if (createAudioTranscriptionConfigurationFingerprint(current) !== createAudioTranscriptionConfigurationFingerprint(configuration)) {
+        throw new AudioTranscriptionError("approval-invalidated", "The transcription destination changed. Send the audio again.");
+      }
     };
     validateSelection();
 
@@ -2572,6 +2921,7 @@ class ChatController {
         }
       );
 
+      if (activeRequest?.isChatGptSelectionCurrent) validateSelection();
       for (let index = 0; index < audioAttachments.length; index += 1) {
         const attachment = audioAttachments[index];
         const result = batch.results[index];
@@ -2619,12 +2969,13 @@ class ChatController {
     this.draftAttachments = this.draftAttachments.filter((attachment) => attachment.id !== attachmentId);
   }
 
-  consumeDraftAttachmentsForRequest() {
+  consumeDraftAttachmentsForRequest(messageId = "") {
     if (this.draftAttachments.length === 0) {
       return [];
     }
 
     const requestAttachments = this.draftAttachments;
+    for (const attachment of requestAttachments) attachment.messageId = messageId;
     this.attachments.push(...requestAttachments);
     this.draftAttachments = [];
     return requestAttachments;
@@ -2644,6 +2995,7 @@ class ChatController {
     this.resetMcpLimitWarningSession();
     const savedSession = await this.persistCurrentSession();
     this.sessionMode = normalizeSessionMode(options.sessionMode);
+    if (!this.isCommandActionSession()) this.chatGptSelection = this.getPreferredChatGptSelection();
     this.setCurrentSessionId(createId("session"));
     this.messages = this.isCommandActionSession() ? [] : [createWelcomeMessage()];
     this.changeProposals = [];
@@ -2660,6 +3012,7 @@ class ChatController {
     this.lastRequestAutoSkillIds = [];
     this.suppressedModelSkillIds.clear();
     this.manualMcpServerIds = new Set(this.getDefaultManualMcpServerIds());
+    this.explicitMcpServerIds.clear();
     this.refreshSkillMcpAttachmentState();
     this.currentSessionPath = null;
     this.sessionTitle = "";
@@ -2808,15 +3161,18 @@ class ChatController {
       sessionId: this.currentSessionId,
       sessionMode: this.sessionMode,
       sessionTitle: this.sessionTitle || undefined,
+      ...(this.chatGptSelection ? { chatGptSelection: this.chatGptSelection } : {}),
       messages: this.messages.map(serializeMessage),
       changeProposals: this.changeProposals.map(serializeProposal),
-      mcpToolCalls: this.mcpToolCalls.map(serializeMcpToolCallForSession),
+      mcpToolCalls: this.mcpToolCalls.map((toolCall) =>
+        serializeMcpToolCallForSession(toolCall, this.mcpToolChainStates.get(toolCall)?.chatGptMixedSearch === true)),
       attachments: this.attachments.map(serializeAttachment),
       activeNoteContextPath: this.activeNoteContextPath,
       activeNoteContextOrigin: this.activeNoteContextOrigin,
       activeNoteContextSuppressed: this.activeNoteContextSuppressed === true,
       suppressedModelSkillIds: normalizeSessionSkillExclusions([...this.suppressedModelSkillIds]),
-      manualMcpServerIds: this.getManualMcpServerIds()
+      manualMcpServerIds: this.getManualMcpServerIds(),
+      ...(this.explicitMcpServerIds.size ? { explicitMcpServerIds: this.normalizeManualMcpServerIds([...this.explicitMcpServerIds]) } : {})
     };
   }
 
@@ -2828,6 +3184,8 @@ class ChatController {
     this.pendingMcpLimitActions.clear();
     this.resolvingMcpLimitAction = false;
     this.sessionMode = normalizeSessionMode(snapshot?.sessionMode);
+    this.chatGptSelection = snapshot && Object.hasOwn(snapshot, "chatGptSelection") ? normalizeChatGptSelection(snapshot.chatGptSelection) : null;
+    this.explicitMcpServerIds = new Set(this.normalizeManualMcpServerIds(snapshot?.explicitMcpServerIds));
     this.setCurrentSessionId(
       normalizeChatSessionId(snapshot?.sessionId) ||
       getChatSessionIdFromPath(options.sessionPath) ||
@@ -2986,8 +3344,8 @@ class ChatController {
         metadataWarning: skill.metadataWarning || "",
         approximateTokens: Math.ceil(String(skill.systemPrompt || "").length / 4),
         sourcePath: skill.sourcePath,
-        builtin: Boolean(skill.builtinId || getBuiltinSkill(skill.id)),
-        builtinId: skill.builtinId || getBuiltinSkill(skill.id)?.id
+        builtin: Boolean(skill.builtinId),
+        builtinId: skill.builtinId
       }))
       .sort((left, right) => left.name.localeCompare(right.name));
   }
@@ -2999,7 +3357,15 @@ class ChatController {
   }
 
   isSkillEnabled(skillId) {
-    return this.settings.skillSettings?.[skillId]?.enabled !== false;
+    const legacyId = getBuiltinSkill(skillId)?.legacyId;
+    const enabled = this.settings.skillSettings?.[skillId]?.enabled ??
+      (legacyId ? this.settings.skillSettings?.[legacyId]?.enabled : undefined);
+    return enabled !== false;
+  }
+
+  resolveSkillId(skillId) {
+    const renamed = getRenamedBuiltinSkill(skillId);
+    return renamed && !this.skillRegistry.get(skillId) && this.skillRegistry.get(renamed.id) ? renamed.id : skillId;
   }
 
   isSkillAvailableForRetainedRequest(skill) {
@@ -3010,8 +3376,10 @@ class ChatController {
   }
 
   isSkillSuppressedForSession(skill) {
-    return Boolean(skill && skill.invocation === "model" && !skill.hidden && !skill.required &&
-      this.suppressedModelSkillIds.has(skill.id));
+    if (!skill || skill.invocation !== "model" || skill.hidden || skill.required) return false;
+    const legacyId = getBuiltinSkill(skill.id)?.legacyId;
+    return this.suppressedModelSkillIds.has(skill.id) ||
+      Boolean(legacyId && this.suppressedModelSkillIds.has(legacyId) && this.resolveSkillId(legacyId) === skill.id);
   }
 
   getVisibleSkillContexts() {
@@ -3076,10 +3444,6 @@ class ChatController {
     }
 
     return "";
-  }
-
-  getContextFileName() {
-    return this.getContextState().label;
   }
 
   getCurrentActiveNotePath() {
@@ -3264,6 +3628,8 @@ class ChatController {
     }
 
     this.suppressedModelSkillIds.delete(skillId);
+    const legacyId = getBuiltinSkill(skillId)?.legacyId;
+    if (legacyId && this.resolveSkillId(legacyId) === skillId) this.suppressedModelSkillIds.delete(legacyId);
     this.skillRegistry.activate(skillId);
     this.refreshSkillMcpAttachmentState();
     void this.persistCurrentSession();
@@ -3330,6 +3696,12 @@ class ChatController {
     if (proposal.contentUnavailable) {
       return { ok: false, message: "Patch content is not stored in session history. Prepare the patch again." };
     }
+    const origin = this.mcpToolCalls.find((item) => item.id === proposal.originToolCallId);
+    const chainState = origin ? this.mcpToolChainStates.get(origin) : null;
+    const isChatGptProposal = chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID;
+    if (isChatGptProposal && !this.isChatGptToolChainCurrent(chainState)) {
+      return { ok: false, message: PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE };
+    }
 
     proposal.status = "accepted";
     proposal.applicationState = "applying";
@@ -3340,7 +3712,7 @@ class ChatController {
       source: "per-call-approval",
       ...(proposal.notePath?.toLowerCase().endsWith(".canvas") ? {
         isCurrent: () => this.isCanvasToolAuthorizationCurrent(this.mcpToolCalls.find((call) => call.id === proposal.originToolCallId))
-      } : {})
+      } : isChatGptProposal ? { isCurrent: () => this.isChatGptToolChainCurrent(chainState) } : {})
     };
     proposal.applicationAuthorizationSource = authorization.source;
     void this.notifyStateChanged();
@@ -3362,8 +3734,6 @@ class ChatController {
 
     // The write is complete. No later failure may change its outcome or allow another Accept.
     proposal.applicationState = "applied";
-    const origin = this.mcpToolCalls.find((item) => item.id === proposal.originToolCallId);
-    const chainState = origin ? this.mcpToolChainStates.get(origin) : null;
     try {
       this.completePatchApplication(proposal, chainState);
       this.finishPatchChainAfterManualAcceptance(chainState);
@@ -3412,7 +3782,7 @@ class ChatController {
         return { ok: false, reason: "waiting-for-patch-review", message: "Apply the pending patch before continuing this request." };
       }
     }
-    const provider = this.providerRegistry.get(chainState.providerId);
+    const provider = this.getRequestProvider(chainState.providerId);
     if (!provider || !chainState.model || !chainState.boundMcpCatalog ||
       !this.isProviderContinuationConfigurationCurrent(chainState, provider, chainState.model, [])) {
       this.stopPatchChain(chainState, PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE);
@@ -3421,11 +3791,13 @@ class ChatController {
     return null;
   }
 
-  stopPatchChain(chainState, message) {
+  stopPatchChain(chainState, message, { excludeProposalId } = {}) {
     if (!chainState) return;
     chainState.stopped = message;
     for (const proposal of this.changeProposals) {
-      if (proposal.originChainId === chainState.chainId) proposal.continuationError = message;
+      if (proposal.originChainId === chainState.chainId && proposal.id !== excludeProposalId) {
+        proposal.continuationError = message;
+      }
     }
     chainState.workList = null;
     chainState.attachmentContext = null;
@@ -3526,13 +3898,14 @@ class ChatController {
     return state.pendingPatchIds?.size > 0 ? "Waiting for patch review and successful application." : "";
   }
 
-  cancelProposalContinuation(proposalId) {
+  cancelProposalContinuation(proposalId, { reportOnProposal = true } = {}) {
     const proposal = this.changeProposals.find((item) => item.id === proposalId);
     const origin = this.mcpToolCalls.find((item) => item.id === proposal?.originToolCallId);
     const chainState = origin ? this.mcpToolChainStates.get(origin) : null;
     const message = "This request was stopped. Any write already in progress will finish, but dependent work will not run. Send a new request to continue.";
-    this.stopPatchChain(chainState, message);
-    if (proposal) proposal.continuationError = message;
+    this.stopPatchChain(chainState, message, { excludeProposalId: reportOnProposal ? undefined : proposalId });
+    if (proposal && reportOnProposal) proposal.continuationError = message;
+    else if (proposal?.continuationError === message) proposal.continuationError = "";
     void this.notifyStateChanged();
     return { ok: Boolean(chainState), message };
   }
@@ -3585,7 +3958,7 @@ class ChatController {
     }
 
     proposal.error = "";
-    this.cancelProposalContinuation(proposalId);
+    this.cancelProposalContinuation(proposalId, { reportOnProposal: false });
 
     try {
       if (proposal.notePath?.toLowerCase().endsWith(".canvas")) proposal.canvasRollbackAuthorization = {
@@ -3641,6 +4014,28 @@ class ChatController {
     if (commandId && !command) {
       throw new Error("The selected command is unavailable. Reload commands and try again.");
     }
+    const selectionBeforeCatalogLoad = this.chatGptSelection;
+    if (selectionBeforeCatalogLoad && this.chatGptModelLoad?.accountId === selectionBeforeCatalogLoad.accountId) {
+      const sessionId = this.currentSessionId;
+      await this.chatGptModelLoad.promise.catch(() => {});
+      if (selectionBeforeCatalogLoad !== this.chatGptSelection || sessionId !== this.currentSessionId) {
+        throw new Error("The ChatGPT session, account, or model changed. Send a new request.");
+      }
+    }
+    const chatGptPlan = this.getChatGptPlanState();
+    const skillCommand = command ? null : this.parseSkillCommand(trimmed);
+    if (chatGptPlan) {
+      if (this.sending) return { ok: false, reason: "ignored" };
+      if (chatGptPlan.problem) throw new Error(chatGptPlan.problem);
+      if (!skillCommand || skillCommand.prompt) {
+        const provider = this.getSelectedProvider();
+        for (const attachment of this.draftAttachments) {
+          if (attachment.kind === "image" && this.isAttachmentReadyForRequest(attachment)) {
+            provider.validateImageAttachment(attachment.dataUrl);
+          }
+        }
+      }
+    }
 
     const commandExpansion = command ? expandCommand(command, trimmed, {
       activeNotePath: this.getActiveNotePathContextForRequest().path,
@@ -3661,14 +4056,20 @@ class ChatController {
       };
     }
 
-    const skillCommand = command ? null : this.parseSkillCommand(trimmed);
     const fallbackAttachmentPrompt = this.hasReadyDraftAttachments() ? "Review the attached file(s)." : "";
     const effectiveContent = commandExpansion?.content || skillCommand?.prompt || trimmed || fallbackAttachmentPrompt;
     const displayContent = command ? `${trimmed}` : (skillCommand?.prompt ? effectiveContent : (trimmed || fallbackAttachmentPrompt));
     const pendingContinuation = this.pendingRequestContinuation;
+    const provider = this.getSelectedProvider();
+    const model = this.getSelectedModelId();
+    const selectedEffort = this.getChatReasoningEffort(provider, model);
     const requestSnapshot = this.createRequestSnapshot({
       rootUserContent: effectiveContent, currentUserContent: effectiveContent,
-      commandId: command?.id || ""
+      omitVaultName: Boolean(chatGptPlan),
+      commandId: command?.id || "",
+      reasoningEffort: selectedEffort.value ? Object.freeze({
+        providerId: selectedEffort.providerId, model: selectedEffort.model, value: selectedEffort.value
+      }) : null
     });
     const contextBudgetScope = { suppressed: false, requestSnapshot, commandConfirmed: false };
     const maxToolsScope = { unlimited: false, routingDecision: null };
@@ -3711,7 +4112,7 @@ class ChatController {
     }
 
     this.lastRequestAutoSkillIds = [];
-    const requestAttachments = this.consumeDraftAttachmentsForRequest();
+    const requestAttachments = this.consumeDraftAttachmentsForRequest(userMessage.id);
 
     const loadingMessage = {
       id: createId("message"),
@@ -3726,6 +4127,8 @@ class ChatController {
       reasoningStreaming: false,
       requestStatusText: "",
       requestError: "",
+      ...(chatGptPlan ? { discardPartialResponse: true } : {}),
+      activityTurnId: userMessage.id,
       createdAt: Date.now()
     };
     this.messages.push(loadingMessage);
@@ -3734,16 +4137,10 @@ class ChatController {
     this.activeRequest = activeRequest;
 
     try {
-      const selectedProviderId = this.settings.selectedProviderId;
-      const provider = selectedProviderId
-        ? this.providerRegistry.get(selectedProviderId)
-        : this.providerRegistry.first();
-
       if (!provider) {
         throw new Error("No provider is configured.");
       }
 
-      const model = this.getSelectedModelId();
       if (!model) {
         throw new Error("Set a model in CoDriver settings before sending a message.");
       }
@@ -3755,9 +4152,11 @@ class ChatController {
         startedAt: Date.now()
       });
 
-      await this.processRequestAudioAttachments(requestAttachments, activeRequest);
-      const activeNoteContext = await this.getNoteContextForRequest(command ? trimmed : effectiveContent);
       const activeNotePathContext = this.getActiveNotePathContextForRequest();
+      await this.processRequestAudioAttachments(requestAttachments, activeRequest);
+      const activeNoteContext = chatGptPlan
+        ? await this.vaultReader.readLinkedMarkdownContexts(command ? trimmed : effectiveContent, activeNotePathContext.path ?? "")
+        : await this.getNoteContextForRequest(command ? trimmed : effectiveContent);
       const attachmentContext = this.getAttachmentContextForRequest(requestAttachments);
       const runRequestProviderWorkflow = async ({
         activeRequest,
@@ -3791,7 +4190,7 @@ class ChatController {
             noteChangeRequested: null,
             continuesPreviousRequest: false
           }
-          : await this.getRequestRoutingDecision(provider, model, commandRoutingExpansion?.content || effectiveContent, activeNoteContext, attachmentContext, {
+          : await this.getRequestRoutingDecision(provider, model, commandRoutingExpansion?.content || effectiveContent, chatGptPlan ? null : attachmentContext, {
             activeRequest,
             loadingMessage,
             overrideContextBudget,
@@ -3876,6 +4275,7 @@ class ChatController {
           fingerprint: safeDiagnosticLabel(boundMcpCatalog.fingerprint),
           requiredTools: summarizeRequiredMcpCatalogToolsForDiagnostics(boundMcpCatalog.entries)
         });
+        if (chatGptPlan) this.refreshVaultEvidence();
         const chainState = this.createMcpToolChainState(requestSkills, noteChangeRequested, {
           providerId: provider.id,
           providerBinding: getProviderContinuationBinding(provider),
@@ -3891,6 +4291,7 @@ class ChatController {
           continuationContext,
           contextBudgetScope,
           activeNotePathContext,
+          linkedNotePaths: chatGptPlan ? activeNoteContext.map(({ path }) => path) : [],
           priorToolResults: continuesPreviousRequest
             ? pendingContinuation.toolResults
             : [],
@@ -3905,7 +4306,9 @@ class ChatController {
           continuationContext,
           activeNotePathContext,
           boundMcpCatalog,
-          requestSnapshot: chainState.requestSnapshot
+          requestSnapshot: chainState.requestSnapshot,
+          includeRecentMcpResults: !chatGptPlan,
+          planTools: Boolean(chatGptPlan)
         });
         const nativeTools = this.createMcpNativeToolDefinitions(boundMcpCatalog);
         chainState.nativeToolFingerprint = createNativeToolFingerprint(nativeTools);
@@ -3974,36 +4377,6 @@ class ChatController {
             };
           }
 
-          const noteChangeRetryResult = await this.retryMissingNoteChangeToolCallIfNeeded(response, {
-            phase: "initial",
-            retryPhase: "note-change-tool-retry",
-            retryPurpose: "note-change-tool-retry",
-            provider,
-            model,
-            providerMessages,
-            requestSkills,
-            nativeTools,
-            activeRequest,
-            loadingMessage,
-            requestStartedAt,
-            chainState,
-            overrideContextBudget,
-            resume: runInitialProviderTurn
-          });
-          if (noteChangeRetryResult.blocked) {
-            return {
-              ok: false,
-              reason: CONTEXT_BUDGET_BLOCKED_REASON
-            };
-          }
-          response = noteChangeRetryResult.response;
-          if (noteChangeRetryResult.cancelled) {
-            return {
-              ok: false,
-              reason: "cancelled"
-            };
-          }
-
           this.completeRequestInfo(response, {
             status: "complete",
             startedAt: requestStartedAt,
@@ -4012,7 +4385,6 @@ class ChatController {
 
           await this.applyProviderResponse(response, {
             loadingMessage,
-            activeNoteContext,
             effectiveContent: chainState.rootUserContent || effectiveContent,
             userMessage,
             activeRequest,
@@ -4047,6 +4419,7 @@ class ChatController {
 
       const isAudioError = error instanceof AudioTranscriptionError;
       const detail = error instanceof Error ? error.message : "Unknown provider error.";
+      if (chatGptPlan) loadingMessage.content = "";
       loadingMessage.status = "error";
       loadingMessage.time = currentTimeLabel();
       loadingMessage.reasoningCollapsed = true;
@@ -4072,6 +4445,12 @@ class ChatController {
       };
     } finally {
       delete userMessage.providerContent;
+      for (const attachment of requestAttachments) {
+        attachment.text = "";
+        attachment.dataUrl = "";
+        attachment.readArrayBuffer = undefined;
+        attachment.details = {};
+      }
       if (this.activeRequest === activeRequest) {
         this.activeRequest = null;
         this.sending = false;
@@ -4084,12 +4463,16 @@ class ChatController {
     const abortController = typeof AbortController === "function"
       ? new AbortController()
       : null;
+    const chatGptSelection = this.chatGptSelection;
+    const sessionId = this.currentSessionId;
 
     return {
       loadingMessageId,
       abortController,
       signal: abortController?.signal,
       audioTranscriptionConfiguration: this.getAudioAttachmentProcessingConfiguration(),
+      ...(chatGptSelection ? { isChatGptSelectionCurrent: () => this.chatGptSelection === chatGptSelection &&
+        this.currentSessionId === sessionId && !this.getChatGptPlanState()?.problem } : {}),
       cancelled: false,
       streamingRequested: false,
       receivedProviderProgress: false,
@@ -4103,14 +4486,23 @@ class ChatController {
   }
 
   handleProviderProgress(loadingMessage, activeRequest, event) {
-    if (!loadingMessage || this.isRequestCancelled(activeRequest) || !event || typeof event !== "object") {
+    if (!loadingMessage || !["loading", "streaming"].includes(loadingMessage.status) ||
+      (activeRequest?.loadingMessageId && activeRequest.loadingMessageId !== loadingMessage.id) ||
+      this.isRequestCancelled(activeRequest) || !event || typeof event !== "object") {
       return;
     }
     const delta = typeof event.delta === "string" ? event.delta : "";
-    if (!delta) {
+    if (event.type === "web-search-activity") {
+      if (!WEB_SEARCH_ACTIVITIES.has(event.activity)) return;
+      loadingMessage.webSearchActivity = event.activity;
+    } else if (!delta) {
       return;
-    }
-    if (event.type === "reasoning-delta") {
+    } else if (event.type === "commentary-delta") {
+      if (!readActivityId(event.itemId)) return;
+      const previous = loadingMessage.activityCommentaryPreview;
+      const text = (previous?.id === event.itemId ? previous.text : "") + delta;
+      loadingMessage.activityCommentaryPreview = { id: event.itemId, text: text.slice(0, 64 * 1024) };
+    } else if (event.type === "reasoning-delta") {
       appendReasoningDelta(loadingMessage, delta);
       if (loadingMessage.status !== "streaming") {
         loadingMessage.status = "loading";
@@ -4178,6 +4570,13 @@ class ChatController {
     const chainState = mcpChainState ?? this.createMcpToolChainState();
     const diagnosticContext = this.responseDiagnosticContexts.get(response);
     this.responseDiagnosticContexts.delete(response);
+    const isPlan = chainState.providerId === CHATGPT_PLAN_PROVIDER_ID;
+    if (isPlan && (!response?.isCurrent?.() || this.isRequestCancelled(activeRequest) ||
+      !this.isProviderContinuationConfigurationCurrent(chainState, this.getRequestProvider(chainState.providerId), chainState.model, []))) {
+      diagnosticContext?.redactor.clear();
+      this.clearProviderContinuationContext(chainState);
+      throw new Error(PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE);
+    }
     if (activeRequest) {
       activeRequest.mcpChainState = chainState;
       chainState.activeRequest = activeRequest;
@@ -4192,12 +4591,15 @@ class ChatController {
     if (response?.providerContext && typeof response.providerContext === "object") {
       chainState.providerContext = response.providerContext;
       chainState.providerContextCharacters = readFiniteNumber(response.providerContextCharacters, 0);
+      if (isPlan && response.webSearchActivity === "searched-web") chainState.chatGptMixedSearch = true;
     }
     if (attachmentContext?.included && !chainState.attachmentContext?.included) {
       chainState.attachmentContext = attachmentContext;
     }
 
-    const parsedToolResponse = parseModelResponseForMcpToolCalls(response.content ?? "");
+    const parsedToolResponse = isPlan
+      ? { displayContent: response.content ?? "", toolCalls: [] }
+      : parseModelResponseForMcpToolCalls(response.content ?? "");
     const providerToolCalls = normalizeProviderToolCalls(response.toolCalls);
     const hasProviderToolAttempt = parsedToolResponse.toolCalls.length > 0 || providerToolCalls.length > 0;
     if (
@@ -4205,7 +4607,7 @@ class ChatController {
       hasProviderToolAttempt &&
       !this.isProviderContinuationConfigurationCurrent(
         chainState,
-        chainState.providerId ? this.providerRegistry.get(chainState.providerId) : null,
+        chainState.providerId ? this.getRequestProvider(chainState.providerId) : null,
         chainState.model,
         []
       )
@@ -4228,6 +4630,11 @@ class ChatController {
       ...parsedToolResponse.toolCalls,
       ...providerToolCalls
     ], chainState);
+    if (isPlan && !this.isChatGptToolChainCurrent(chainState)) {
+      diagnosticContext?.redactor.clear();
+      this.clearProviderContinuationContext(chainState);
+      throw new Error(PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE);
+    }
     chainState.pendingProviderCallIds = newToolCalls
       .map((toolCall) => typeof toolCall.providerCallId === "string" ? toolCall.providerCallId : "")
       .filter(Boolean);
@@ -4256,6 +4663,8 @@ class ChatController {
     for (const toolCall of newToolCalls) {
       this.mcpToolChainStates.set(toolCall, chainState);
       toolCall.requiresLiveChain = true;
+      toolCall.activityTurnId = loadingMessage.activityTurnId ?? chainState.requestSnapshot?.messageId;
+      toolCall.activityResponseId = loadingMessage.id;
     }
     void this.logDiagnostic("mcp.tool_chain.model_response.parsed", {
       ...createMcpToolChainDiagnostic(chainState),
@@ -4277,7 +4686,17 @@ class ChatController {
         toolCalls: summarizeMcpToolCallsForDiagnostics(newToolCalls)
       });
     }
+    if (isPlan && (response.webSearch || response.webSearchActivity) && (this.isRequestCancelled(activeRequest) ||
+      !response.isCurrent() || !this.isChatGptToolChainCurrent(chainState))) {
+      diagnosticContext?.redactor.clear();
+      this.clearProviderContinuationContext(chainState);
+      throw new Error(PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE);
+    }
     loadingMessage.status = "complete";
+    loadingMessage.activityTurnId ??= chainState.requestSnapshot?.messageId;
+    loadingMessage.activityIntermediate = newToolCalls.length > 0;
+    loadingMessage.activityCommentary = normalizeActivityCommentary(response.commentary);
+    delete loadingMessage.activityCommentaryPreview;
     loadingMessage.time = currentTimeLabel();
     loadingMessage.reasoningCollapsed = true;
     loadingMessage.reasoningStreaming = false;
@@ -4289,6 +4708,13 @@ class ChatController {
       newToolCalls.length,
       this.createUnavailableToolCallFallbackMessage(response, chainState.boundMcpCatalog)
     );
+    delete loadingMessage.webSearchActivity;
+    if (isPlan && response.webSearchActivity === "searched-web") loadingMessage.webSearchIntermediate = true;
+    loadingMessage.hostedSearchPerformed = isPlan && (response.hostedSearchPerformed === true ||
+      response.webSearchActivity === "searched-web");
+    if (isPlan && response.webSearch) {
+      loadingMessage.webSearch = normalizeWebSearch(response.webSearch, loadingMessage.content);
+    }
     const stoppedAtProviderLimit = response?.metadata?.outputLimitReached === true ||
       response?.metadata?.contextWindowLimitReached === true;
     loadingMessage.hidden = stoppedAtProviderLimit &&
@@ -4315,7 +4741,8 @@ class ChatController {
       loadingMessage.sendToProvider = false;
       this.pendingRequestContinuation = null;
     } else {
-      this.updatePendingRequestContinuation(chainState, {
+      if (isPlan) this.pendingRequestContinuation = null;
+      else this.updatePendingRequestContinuation(chainState, {
         effectiveContent,
         assistantContent: loadingMessage.content,
         proposalCandidateCount: 0,
@@ -4366,8 +4793,9 @@ class ChatController {
       commandId: options.commandId || "",
       rootUserContent,
       currentUserContent,
+      reasoningEffort: options.reasoningEffort ?? null,
       fingerprint: hashText(JSON.stringify([rootUserContent, currentUserContent])),
-      corePrompt: createCoreSystemPrompt({ vaultName: this.app?.vault?.getName?.(), now: new Date() })
+      corePrompt: createCoreSystemPrompt({ vaultName: options.omitVaultName ? undefined : this.app?.vault?.getName?.(), now: new Date() })
     });
   }
 
@@ -4376,6 +4804,10 @@ class ChatController {
     return {
       requestSnapshot,
       evidenceVaultRevision: this.directApiAccess?.vaultRevision ?? null,
+      pluginMethodBindings: this.areCoDriverVaultToolsEnabled() &&
+        this.settings.codriverVaultToolSettings?.[CODRIVER_API_CALL_TOOL_NAME]?.enabled !== false
+        ? this.directApiAccess.capturePluginMethodBindings(this.settings)
+        : null,
       chainId: createId("mcp-chain"),
       sessionId: this.currentSessionId,
       pendingPatchIds: new Set(),
@@ -4404,6 +4836,7 @@ class ChatController {
       continuationContext: options.continuationContext ?? null,
       contextBudgetScope: options.contextBudgetScope ?? { suppressed: false },
       activeNotePathContext: normalizeActiveNotePathContext(options.activeNotePathContext),
+      linkedNotePaths: new Set(options.linkedNotePaths),
       priorToolResults: Array.isArray(options.priorToolResults) ? [...options.priorToolResults] : [],
       providerContext: null,
       providerContextCharacters: 0,
@@ -4692,7 +5125,7 @@ class ChatController {
   async blockMcpToolChainAtLimit(toolCall, chainState) {
     const actionId = createId("mcp-call-limit");
     const provider = chainState.providerId
-      ? this.providerRegistry.get(chainState.providerId)
+      ? this.getRequestProvider(chainState.providerId)
       : this.providerRegistry.first();
     const message = {
       id: createId("message"), role: "assistant", author: "CoDriver",
@@ -4751,12 +5184,12 @@ class ChatController {
           ? { [COMMAND_CONTEXT]: true } : {})
       }));
 
-    const providerMessages = [
-      this.createProviderSystemMessage(requestSkills, options.boundMcpCatalog ?? null, options.requestSnapshot)
-    ];
+    const providerMessages = [this.createProviderSystemMessage(requestSkills, options.boundMcpCatalog ?? null,
+      options.requestSnapshot, options.planTools)];
 
-    if (activeNoteContext?.included) {
-      providerMessages.push(this.createActiveNoteContextMessage(activeNoteContext));
+    const noteContexts = Array.isArray(activeNoteContext) ? activeNoteContext : [activeNoteContext];
+    for (const context of noteContexts) {
+      if (context?.included) providerMessages.push(this.createActiveNoteContextMessage(context));
     }
 
     if (options.activeNotePathContext?.included) {
@@ -4875,11 +5308,11 @@ class ChatController {
       catalogHasMcpTool(effectiveCatalog, CODRIVER_VAULT_SERVER_ID, CODRIVER_VAULT_READ_TARGET_TOOL_NAME)
     ) {
       lines.push(
-        "If the last tool result is an active file path and the user asked about a named heading, section, block, frontmatter field, note properties, or link metadata in the active note, prefer CoDriver Vault.codriver_vault_get_document_map with that exact Path. Use includeFrontmatterValues only when all properties are needed, includeLinks only when link metadata is needed, and use CoDriver Vault.codriver_vault_read_target after the map confirms a specific target."
+        "For an exact active Markdown (.md) path, use CoDriver Vault.codriver_vault_get_document_map for a named heading, section, block, frontmatter field, note properties, or link metadata. Use includeFrontmatterValues only when all properties are needed, includeLinks only when link metadata is needed, and use CoDriver Vault.codriver_vault_read_target after the map confirms a specific target."
       );
     }
     if (catalogHasMcpTool(effectiveCatalog, CODRIVER_VAULT_SERVER_ID, CODRIVER_VAULT_READ_TOOL_NAME)) {
-      lines.push("If the last tool result is an active file path and the user asked broadly about the active note, request CoDriver Vault.codriver_vault_read with that exact Path.");
+      lines.push("Use CoDriver Vault.codriver_vault_read with the exact active .md path for a broad Markdown read, or with an exact .canvas path when the saved Canvas graph is needed.");
     }
     lines.push(
       "If required context is missing, ask one concise clarification question.",
@@ -4974,177 +5407,6 @@ class ChatController {
     };
   }
 
-  createNoteChangeToolRetryMessage() {
-    return {
-      role: "user",
-      content: [
-        "The previous response did not use a tool even though the user requested a change to an existing note.",
-        "Do not show a proposed replacement, patch object, JSON draft, or completed-change claim as ordinary chat text.",
-        "If the requested change is fully determined, call exactly one appropriate tool from the current catalog now.",
-        "For existing Markdown body/frontmatter edits or Canvas JSON text edits, use CoDriver Vault.codriver_vault_patch_note when it is available. This always prepares a proposal card. By default the user reviews it before application; an explicit exact-tool automatic permission may apply a newly prepared proposal through the same stale-safe path.",
-        "If exact current context is still missing, call exactly one appropriate read-only tool instead.",
-        "If a user decision is required before any tool can be called, ask exactly one concise clarification question and do not include a draft change.",
-        "Never invent a tool name and never emit a codriver-proposal block."
-      ].join("\n")
-    };
-  }
-
-  async retryMissingNoteChangeToolCallIfNeeded(response, options) {
-    const {
-      phase,
-      retryPhase,
-      retryPurpose,
-      provider,
-      model,
-      providerMessages,
-      requestSkills,
-      nativeTools,
-      activeRequest,
-      loadingMessage,
-      requestStartedAt,
-      chainState,
-      noteChangeAlreadyHandled = false,
-      overrideContextBudget = false,
-      resume = null
-    } = options;
-    const missingRequiredToolCall = (
-      chainState?.noteChangeRequested === true &&
-      !noteChangeAlreadyHandled &&
-      chainState?.noteChangeHandled !== true &&
-      !isEmptyProviderResponse(response) &&
-      !providerResponseHasMcpToolCall(response) &&
-      !isConciseNoteChangeClarification(response)
-    );
-    if (missingRequiredToolCall && (activeRequest?.streamingRequested === true || provider?.allowResponseRetries === false)) {
-      const diagnostic = activeRequest?.streamingRequested === true
-        ? "provider.note_change_tool.streaming_contract_failed"
-        : "provider.note_change_tool.buffered_contract_failed";
-      void this.logDiagnostic(diagnostic, {
-        ...createMcpToolChainDiagnostic(chainState),
-        phase,
-        model: safeDiagnosticLabel(model),
-        responseContentLength: String(response?.content ?? "").length,
-        providerToolCallCount: Array.isArray(response?.toolCalls) ? response.toolCalls.length : 0
-      });
-      return {
-        response: {
-          ...response,
-          content: "CoDriver could not prepare a reviewable note change because the model did not call an available note-change tool. No vault change was made. Please retry or clarify the requested change.",
-          toolCalls: []
-        },
-        cancelled: false,
-        retried: false,
-        contractFailed: true
-      };
-    }
-    if (
-      chainState?.noteChangeRequested !== true ||
-      noteChangeAlreadyHandled ||
-      chainState?.noteChangeHandled === true ||
-      isEmptyProviderResponse(response) ||
-      providerResponseHasMcpToolCall(response) ||
-      isConciseNoteChangeClarification(response)
-    ) {
-      return {
-        response,
-        cancelled: false,
-        retried: false
-      };
-    }
-
-    this.completeRequestInfo(response, {
-      status: "waiting",
-      startedAt: requestStartedAt,
-      toolCallCount: Array.isArray(response?.toolCalls) ? response.toolCalls.length : 0
-    });
-    void this.logDiagnostic("provider.note_change_tool.retry", {
-      ...createMcpToolChainDiagnostic(chainState),
-      phase,
-      model: safeDiagnosticLabel(model),
-      responseContentLength: String(response?.content ?? "").length,
-      messageCount: providerMessages.length,
-      nativeToolCount: nativeTools.length
-    });
-
-    const retryMessages = [
-      ...providerMessages,
-      this.createNoteChangeToolRetryMessage()
-    ];
-    const continuationMessage = retryMessages.at(-1);
-    if (chainState && response?.providerContext && typeof response.providerContext === "object") {
-      const state = this.ensureMcpToolChainState(chainState);
-      state.providerContext = response.providerContext;
-      state.providerContextCharacters = readFiniteNumber(response.providerContextCharacters, 0);
-      state.pendingProviderCallIds = [];
-    }
-    const retryStartedAt = Date.now();
-    const sent = await this.sendProviderRequestWithBudget({
-      phase: retryPhase,
-      provider,
-      model,
-      providerMessages: retryMessages,
-      requestSkills,
-      nativeTools,
-      activeRequest,
-      loadingMessage,
-      startedAt: retryStartedAt,
-      purpose: retryPurpose,
-      providerContinuationMessages: continuationMessage ? [continuationMessage] : [],
-      overrideContextBudget,
-      resume,
-      mcpChainState: chainState
-    });
-    if (sent.blocked) {
-      return {
-        response,
-        cancelled: false,
-        retried: true,
-        blocked: true,
-        reason: sent.reason
-      };
-    }
-
-    const retryResponse = sent.response;
-    const cancelled = this.isRequestCancelled(activeRequest);
-    if (
-      cancelled ||
-      providerResponseHasMcpToolCall(retryResponse) ||
-      isConciseNoteChangeClarification(retryResponse)
-    ) {
-      return {
-        response: retryResponse,
-        cancelled,
-        retried: true
-      };
-    }
-
-    if (chainState?.noteChangeHandled === true) {
-      return {
-        response: retryResponse,
-        cancelled: false,
-        retried: true
-      };
-    }
-
-    void this.logDiagnostic("provider.note_change_tool.retry_failed", {
-      ...createMcpToolChainDiagnostic(chainState),
-      phase,
-      model: safeDiagnosticLabel(model),
-      responseContentLength: String(retryResponse?.content ?? "").length,
-      providerToolCallCount: Array.isArray(retryResponse?.toolCalls) ? retryResponse.toolCalls.length : 0
-    });
-    return {
-      response: {
-        ...retryResponse,
-        content: "CoDriver could not prepare a reviewable note change because the model did not call an available note-change tool. No vault change was made. Please retry or clarify the requested change.",
-        toolCalls: []
-      },
-      cancelled: false,
-      retried: true,
-      contractFailed: true
-    };
-  }
-
   getAssistantDisplayContent(
     displayContent,
     originalContent,
@@ -5156,9 +5418,7 @@ class ChatController {
     }
 
     if (newToolCallCount > 0) {
-      return newToolCallCount === 1
-        ? "I prepared an MCP tool call for review."
-        : `I prepared ${newToolCallCount} MCP tool calls for review.`;
+      return "";
     }
 
     return originalContent || fallbackContent || "The model returned an empty response after a retry. Try rephrasing the request or specify the missing note/context.";
@@ -6084,8 +6344,10 @@ class ChatController {
     this.manualMcpServerIds ??= new Set();
     if (attached === true) {
       this.manualMcpServerIds.add(server.id);
+      this.explicitMcpServerIds.add(server.id);
     } else {
       this.manualMcpServerIds.delete(server.id);
+      this.explicitMcpServerIds.delete(server.id);
     }
     const skillRequired = this.refreshSkillMcpAttachmentState()
       .serverRequirements
@@ -6378,6 +6640,7 @@ class ChatController {
     const runtime = this.runningMcpToolExecutions.get(toolCallId);
     const chainState = this.mcpToolChainStates.get(toolCall);
     if (chainState?.hasPatchReview) this.stopPatchChain(chainState, "A dependent tool call was cancelled. Send a new request to continue.");
+    else if (chainState?.chatGptMixedSearch) this.stopMcpLimitChain(chainState, "A tool call was cancelled. Send a new request to continue.");
     runtime?.cancel?.("MCP tool call cancelled.");
     toolCall.status = "cancelled";
     toolCall.error = "MCP tool call cancelled.";
@@ -6422,6 +6685,16 @@ class ChatController {
       return { ok: false, reason: "patch-context-expired", message: "The originating request is no longer available. Send a new request." };
     }
     options = { ...options, chainState: owner ?? options.chainState };
+    if (owner && (isDirectApiToolCall(toolCall) || owner.directApiEvidenceChecks?.size) && this.refreshVaultEvidence(owner)) {
+      const message = "Vault or plugin evidence changed after this tool call was prepared. Send a new request.";
+      this.stopMcpLimitChain(owner, message);
+      await this.notifyStateChanged();
+      return { ok: false, reason: "stale-tool-evidence", message };
+    }
+    if (options.chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID &&
+      (!options.chainState.providerContext || !this.isChatGptToolChainCurrent(options.chainState))) {
+      return { ok: false, reason: "continuation-settings-changed", message: PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE };
+    }
     const audioBlock = this.getAudioCreateChainBlock(options.chainState, toolCall);
     if (audioBlock) return audioBlock;
     const patchBlock = this.getPatchChainBlock(options.chainState);
@@ -6655,6 +6928,14 @@ class ChatController {
     const contentRedactor = createContentRedactor();
     const contentOptions = { permit: contentPermit, redactor: contentRedactor,
       sessionId: this.currentSessionId, toolName: toolCall.toolName, callId: toolCall.id };
+    const chain = options.chainState;
+    const sessionId = this.currentSessionId;
+    const canDispatchTool = chain?.providerId === CHATGPT_PLAN_PROVIDER_ID || isDirectApiToolCall(toolCall)
+      ? () => !runtime.signal?.aborted && sessionId === this.currentSessionId &&
+        this.mcpToolCalls.includes(toolCall) && !chain?.stopped && !this.isRequestCancelled(chain?.activeRequest) &&
+        (chain?.providerId !== CHATGPT_PLAN_PROVIDER_ID ||
+          (Boolean(chain.providerContext) && this.isChatGptToolChainCurrent(chain)))
+      : undefined;
     const logDispatch = (headers = {}) => {
       if (runtime.signal?.aborted || contentPermit === null || this.diagnostics?.captureContentPermit?.() !== contentPermit) return;
       for (const value of Object.values(headers)) contentRedactor.add(value);
@@ -6669,9 +6950,17 @@ class ChatController {
     });
 
     try {
+      if (owner && (isDirectApiToolCall(toolCall) || owner.directApiEvidenceChecks?.size) && this.refreshVaultEvidence(owner)) {
+        const message = "Vault or plugin evidence changed after this tool call was prepared. Send a new request.";
+        this.stopMcpLimitChain(owner, message);
+        throw new McpToolCancelledError(message);
+      }
+      if (canDispatchTool && !canDispatchTool()) {
+        throw new McpToolCancelledError(PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE);
+      }
       let result;
       if (server.transport === CODRIVER_INTERNAL_TRANSPORT) {
-        logDispatch();
+        if (!isDirectApiToolCall(toolCall)) logDispatch();
         const toolResultPromise = this.callFirstPartyMcpTool(toolCall, {
           audioAuthorization,
           noteAppendAuthorization,
@@ -6679,6 +6968,8 @@ class ChatController {
           noteDeleteAuthorization,
           fileMoveAuthorization,
           apiAuthorization: options.apiAuthorization,
+          onDirectApiDispatch: logDispatch,
+          canDispatchTool,
           chainState: options.chainState,
           signal: runtime.signal
         });
@@ -6693,6 +6984,7 @@ class ChatController {
           credentialService: this.runtimeSupport.mcpCredentialService,
           oauthService: this.runtimeSupport.mcpOAuthService,
           signal: runtime.signal,
+          canDispatchTool,
           onToolDispatch: logDispatch,
           onDiagnosticSecret: (value) => {
             if (contentPermit !== null && this.diagnostics?.captureContentPermit?.() === contentPermit) contentRedactor.add(value);
@@ -6710,6 +7002,7 @@ class ChatController {
         const client = new McpStdioClient(server, {
           diagnostics: this.diagnostics,
           requestTimeoutMs: this.getMcpToolTimeoutMs(),
+          canDispatchTool,
           onToolDispatch: logDispatch
         });
         const toolResultPromise = client.callTool(toolCall.toolName, toolCall.arguments);
@@ -6726,6 +7019,12 @@ class ChatController {
         throw new Error("Unsupported MCP transport.");
       }
 
+      const completedVaultWrite = isCodriverVaultCreateNoteToolCall(toolCall) || isCodriverVaultDeleteNoteToolCall(toolCall) ||
+        isCodriverVaultAppendNoteToolCall(toolCall) || isCodriverVaultMoveFileToolCall(toolCall) || toolCall.patchApplied === true;
+      if (!completedVaultWrite && options.chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID &&
+        !this.isChatGptToolChainCurrent(options.chainState)) {
+        throw new McpToolCancelledError(PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE);
+      }
       // Invalidate older snapshots before registering this operation's outcome.
       // In particular, a create event must not erase proof of the just-finished create.
       this.refreshVaultEvidence(options.chainState);
@@ -6738,7 +7037,7 @@ class ChatController {
       if (toolCall.output.length > outputLimit) {
         const chainState = options.chainState ?? this.getMcpToolChainStateForToolCall(toolCall);
         const provider = chainState.providerId
-          ? this.providerRegistry.get(chainState.providerId)
+          ? this.getRequestProvider(chainState.providerId)
           : this.providerRegistry.first();
         const actionId = createId("mcp-output-limit");
         toolCall.status = "output-review";
@@ -6851,7 +7150,7 @@ class ChatController {
     }
     const group = this.getMcpToolCallGroup(toolCall);
     const blockingToolCalls = group.filter(isBlockingMcpToolGroupFollowUp);
-    const completedToolCalls = group.filter(isCompletedMcpToolResult);
+    const completedToolCalls = group.filter((call) => isReadyForMcpFollowUp(call, options.chainState));
     const followUpAlreadySent = group.some((item) => item.followUpSent === true);
     void this.logDiagnostic("mcp.tool_group.follow_up.ready_check", {
       groupId: safeDiagnosticLabel(toolCall?.groupId),
@@ -6915,7 +7214,7 @@ class ChatController {
       ? toolCalls.filter((toolCall) => (
           toolCall &&
           !toolCall.contextInvalidated &&
-          (toolCall.status === "complete" || toolCall.status === "error") &&
+          isReadyForMcpFollowUp(toolCall, options.chainState) &&
           this.isMcpToolContextAvailable(toolCall, requestedCatalog)
         ))
       : [];
@@ -7005,9 +7304,7 @@ class ChatController {
     this.restoreRequestInfoForToolCall(firstToolCall);
 
     const providerId = chainState.providerId || this.settings.selectedProviderId;
-    const provider = providerId
-      ? this.providerRegistry.get(providerId)
-      : this.providerRegistry.first();
+    const provider = this.getRequestProvider(providerId);
     if (!provider) {
       this.clearProviderContinuationContext(chainState);
       this.messages.push(createLocalAssistantMessage(PROVIDER_CONTINUATION_SETTINGS_CHANGED_MESSAGE));
@@ -7056,6 +7353,8 @@ class ChatController {
       reasoningStreaming: false,
       requestStatusText: "",
       requestError: "",
+      ...(provider.type === CHATGPT_PLAN_PROVIDER_ID ? { discardPartialResponse: true } : {}),
+      activityTurnId: chainState.requestSnapshot?.messageId,
       createdAt: Date.now()
     };
     this.messages.push(loadingMessage);
@@ -7093,7 +7392,8 @@ class ChatController {
         activeNotePathContext: chainState.activeNotePathContext,
         boundMcpCatalog: chainState.boundMcpCatalog,
         requestSnapshot: chainState.requestSnapshot,
-        toolFollowUp: true
+        toolFollowUp: true,
+        planTools: provider.type === CHATGPT_PLAN_PROVIDER_ID
       });
       const followUpMessages = [
         ...providerMessages,
@@ -7206,39 +7506,6 @@ class ChatController {
           };
         }
 
-        const noteChangeRetryResult = await this.retryMissingNoteChangeToolCallIfNeeded(response, {
-          phase: "mcp-follow-up",
-          retryPhase: "mcp-follow-up-note-change-tool-retry",
-          retryPurpose: "mcp-follow-up-note-change-tool-retry",
-          provider,
-          model,
-          providerMessages: followUpMessages,
-          requestSkills,
-          nativeTools,
-          activeRequest,
-          loadingMessage,
-          requestStartedAt,
-          chainState,
-          noteChangeAlreadyHandled: chainState.noteChangeHandled === true ||
-            completedToolCalls.some(isCompletedNoteChangeActionToolCall),
-          overrideContextBudget,
-          resume: runMcpFollowUpProviderTurn
-        });
-        if (noteChangeRetryResult.blocked) {
-          return {
-            ok: false,
-            reason: noteChangeRetryResult.reason ?? CONTEXT_BUDGET_BLOCKED_REASON
-          };
-        }
-        response = noteChangeRetryResult.response;
-        if (noteChangeRetryResult.cancelled) {
-          this.clearProviderContinuationContext(chainState);
-          return {
-            ok: false,
-            reason: "cancelled"
-          };
-        }
-
         this.completeRequestInfo(response, {
           status: "complete",
           startedAt: requestStartedAt,
@@ -7287,6 +7554,7 @@ class ChatController {
 
       const detail = error instanceof Error ? error.message : "Unknown provider error.";
       this.clearProviderContinuationContext(chainState);
+      if (provider.type === CHATGPT_PLAN_PROVIDER_ID) loadingMessage.content = "";
       loadingMessage.status = "error";
       loadingMessage.time = currentTimeLabel();
       loadingMessage.reasoningCollapsed = true;
@@ -7372,13 +7640,25 @@ class ChatController {
     state.pendingProviderCallIds = [];
   }
 
+  isChatGptToolChainCurrent(state) {
+    return Boolean(state.sessionId === this.currentSessionId && state.chatGptConnectionCurrent?.() &&
+      !this.isRequestCancelled(state.activeRequest) &&
+      this.isProviderContinuationConfigurationCurrent(state, this.getRequestProvider(state.providerId), state.model, []));
+  }
+
+  invalidateProviderContextAfterVaultWrite(state) {
+    if (state?.providerId !== CHATGPT_PLAN_PROVIDER_ID || state.chatGptReplayedVaultResults) {
+      this.clearProviderContinuationContext(state);
+    }
+  }
+
   isProviderContinuationConfigurationCurrent(chainState, provider, model, nativeTools) {
     const state = this.ensureMcpToolChainState(chainState);
     if (state.stopped || state.requestSkillIds?.some((id) => this.isSkillSuppressedForSession(this.skillRegistry.get(id)))) {
       return false;
     }
     const currentProvider = state.providerId
-      ? this.providerRegistry.get(state.providerId)
+      ? this.getRequestProvider(state.providerId)
       : provider;
     if (!currentProvider) {
       return false;
@@ -7395,6 +7675,8 @@ class ChatController {
     if (state.model && state.model !== model) {
       return false;
     }
+    if (state.providerId === CHATGPT_PLAN_PROVIDER_ID && (state.sessionId !== this.currentSessionId ||
+      (state.chatGptConnectionCurrent && !state.chatGptConnectionCurrent()))) return false;
     if (state.boundMcpCatalog && !this.isRequestBoundMcpCatalogCurrent(state)) {
       return false;
     }
@@ -7490,11 +7772,15 @@ class ChatController {
     let invalidatedChainResultCount = 0;
     if (chainState) {
       const state = this.ensureMcpToolChainState(chainState);
+      state.directApiEvidenceChecks?.clear();
       for (const call of this.mcpToolCalls) {
         if (this.mcpToolChainStates.get(call) === state && isCodriverVaultToolCall(call) &&
           isCompletedMcpToolResult(call) && !call.patchApplied) call.contextInvalidated = true;
       }
-      this.clearProviderContinuationContext(state);
+      if (["vault-revision-changed", "opaque-plugin-api"].includes(reason) || state.linkedNotePaths?.has(notePath)) {
+        this.clearProviderContinuationContext(state);
+      }
+      else this.invalidateProviderContextAfterVaultWrite(state);
       const previousChainCount = state.toolResults.length + state.priorToolResults.length;
       state.toolResults = state.toolResults.filter((result) => result?.serverId !== CODRIVER_VAULT_SERVER_ID);
       state.priorToolResults = state.priorToolResults.filter((result) => result?.serverId !== CODRIVER_VAULT_SERVER_ID);
@@ -7523,7 +7809,9 @@ class ChatController {
   }
 
   invalidateRecentVaultFileMoveContext(sourcePath, destinationPath, chainState = null) {
-    this.clearProviderContinuationContext(chainState);
+    if (chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID) {
+      this.invalidateRecentVaultWriteContext(destinationPath, "move-file-tool", chainState);
+    } else this.clearProviderContinuationContext(chainState);
     const normalizedSourcePath = normalizeVaultPath(sourcePath);
     const normalizedDestinationPath = normalizeVaultPath(destinationPath);
     const previousCount = Array.isArray(this.recentMcpToolResults)
@@ -7561,6 +7849,10 @@ class ChatController {
 
   invalidateRecentVaultDeleteContext(notePath, chainState = null) {
     const normalizedPath = normalizeVaultPath(notePath);
+    if (chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID) {
+      this.evidenceVaultRevision = this.directApiAccess?.vaultRevision ?? null;
+      chainState.evidenceVaultRevision = this.evidenceVaultRevision;
+    }
     const previousRecentCount = Array.isArray(this.recentMcpToolResults)
       ? this.recentMcpToolResults.length
       : 0;
@@ -7572,7 +7864,7 @@ class ChatController {
     let invalidatedChainResultCount = 0;
     if (chainState) {
       const state = this.ensureMcpToolChainState(chainState);
-      this.clearProviderContinuationContext(state);
+      this.invalidateProviderContextAfterVaultWrite(state);
       const previousChainCount = state.toolResults.length + state.priorToolResults.length;
       state.toolResults = state.toolResults.filter((result) => result?.serverId !== CODRIVER_VAULT_SERVER_ID);
       state.priorToolResults = state.priorToolResults.filter((result) => result?.serverId !== CODRIVER_VAULT_SERVER_ID);
@@ -7902,6 +8194,7 @@ class ChatController {
     const state = this.mcpToolChainStates.get(toolCall);
     return Boolean(state && state.sessionId === this.currentSessionId && !state.stopped &&
       !this.isRequestCancelled(state.activeRequest) &&
+      (state.providerId !== CHATGPT_PLAN_PROVIDER_ID || this.isChatGptToolChainCurrent(state)) &&
       catalogHasMcpTool(state.boundMcpCatalog, CODRIVER_VAULT_SERVER_ID, toolCall.toolName) &&
       this.resolveMcpToolCall({ serverId: toolCall.serverId, toolName: toolCall.toolName, arguments: toolCall.arguments }, state.boundMcpCatalog).ok);
   }
@@ -7946,7 +8239,8 @@ class ChatController {
         return this.callCodriverVaultTranscribeAudioTool(
           toolCall,
           options.signal,
-          options.audioAuthorization
+          options.audioAuthorization,
+          options.canDispatchTool
         );
       default:
         throw new Error(`CoDriver tool is not implemented: ${toolCall.toolName}`);
@@ -7954,11 +8248,13 @@ class ChatController {
   }
 
   async callDirectApiTool(toolCall, options) {
-    const evidenceBinding = this.directApiAccess.readEvidenceBinding(toolCall.arguments);
     const vaultRevision = this.directApiAccess.vaultRevision;
+    const sessionId = this.currentSessionId;
     const isCurrent = () => this.areCoDriverVaultToolsEnabled() &&
       this.settings.codriverVaultToolSettings?.[CODRIVER_API_CALL_TOOL_NAME]?.enabled !== false &&
+      (!options.canDispatchTool || options.canDispatchTool()) &&
       options.apiAuthorization?.() === true &&
+      !this.directApiAccess.availabilityMessage(toolCall.arguments, this.settings) &&
       toolCall.apiArgumentSignature === hashText(JSON.stringify(toolCall.arguments ?? {})) &&
       toolCall.apiCallBinding === this.directApiAccess.callBinding(toolCall.arguments) &&
       toolCall.apiBinding === this.directApiAccess.binding(this.settings);
@@ -7967,19 +8263,36 @@ class ChatController {
         settings: this.settings,
         signal: options.signal,
         isCurrent,
+        onDispatch: options.onDirectApiDispatch,
         limit: this.getMaxMcpToolResultChars()
       });
     } catch {
       throw new Error("Direct API call failed. Check the method, arguments, target availability and output limits. Plugin work may have had effects before failure.");
     } finally {
       if (toolCall.arguments?.target === "plugin") {
-        const retain = evidenceBinding && vaultRevision !== null &&
-          vaultRevision === this.directApiAccess.vaultRevision &&
-          evidenceBinding === this.directApiAccess.readEvidenceBinding(toolCall.arguments) && isCurrent();
-        if (!retain) this.invalidateRecentVaultWriteContext("", "opaque-plugin-api", options.chainState);
+        const vaultRevisionChanged = vaultRevision !== this.directApiAccess.vaultRevision;
+        const { pluginId, method } = toolCall.arguments;
+        const pinnedMethod = method === undefined ||
+          options.chainState?.pluginMethodBindings?.get(pluginId)?.get(method) === toolCall.apiCallBinding;
+        const retained = vaultRevision !== null && !vaultRevisionChanged &&
+          pinnedMethod && toolCall.apiCallBinding !== "unavailable" && isCurrent();
+        const chain = options.chainState;
+        if (retained && chain) {
+          chain.directApiEvidenceChecks ??= new Map();
+          chain.directApiEvidenceChecks.set(toolCall, isCurrent);
+        } else if (!retained && sessionId === this.currentSessionId) {
+          this.invalidateRecentVaultWriteContext("", "opaque-plugin-api", chain);
+          if (chain && this.mcpToolCalls.some((call) => this.mcpToolChainStates.get(call) === chain &&
+            isExecutableMcpToolCallStatus(call.status))) {
+            this.stopMcpLimitChain(chain, "Plugin evidence changed after this tool group was prepared. Send a new request.");
+          }
+        }
+        const reason = retained
+          ? toolCall.arguments.method === undefined ? "descriptor-discovery" : "plugin-api-call"
+          : vaultRevisionChanged ? "vault-revision-changed"
+            : vaultRevision === null ? "vault-observer-unavailable" : "plugin-call-binding-changed";
         void this.logDiagnostic("mcp.read_evidence.retention", {
-          retained: Boolean(retain), reason: retain ? evidenceBinding.startsWith("descriptor") ? "descriptor-discovery" : "verified-dataview-dql" : "opaque-or-changed-plugin-call",
-          vaultRevisionChanged: vaultRevision !== this.directApiAccess.vaultRevision
+          retained, reason, vaultRevisionChanged
         });
       }
     }
@@ -7987,8 +8300,8 @@ class ChatController {
 
   refreshVaultEvidence(chainState = null) {
     const revision = this.directApiAccess?.vaultRevision ?? null;
-    if (revision === null) return false;
-    const changed = this.evidenceVaultRevision !== revision ||
+    const bindingsChanged = [...(chainState?.directApiEvidenceChecks?.values() ?? [])].some((isCurrent) => !isCurrent());
+    const changed = bindingsChanged || this.evidenceVaultRevision !== revision ||
       (chainState && chainState.evidenceVaultRevision !== revision);
     if (changed) this.invalidateRecentVaultWriteContext("", "vault-revision-changed", chainState);
     return Boolean(changed);
@@ -8016,7 +8329,9 @@ class ChatController {
 
   async callCodriverVaultCreateNoteTool(toolCall, authorization, chainState) {
     const result = await this.vaultWriter.createNote(toolCall.arguments, authorization, toolCall.createNoteReview);
-    this.clearProviderContinuationContext(chainState);
+    if (chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID) {
+      this.invalidateRecentVaultWriteContext(result.path, "create-note-tool", chainState);
+    } else this.clearProviderContinuationContext(chainState);
     return createCodriverJsonToolResult(
       [
         "Vault note created through CoDriver's Obsidian API.",
@@ -8339,15 +8654,6 @@ class ChatController {
     return this.vaultReader.readMentionedMarkdownContext(userContent);
   }
 
-  async getActiveNoteContextForRequest() {
-    return {
-      included: false,
-      reason: "Active note context is not injected automatically. Use CoDriver Vault tools when active note content is needed.",
-      path: null,
-      content: ""
-    };
-  }
-
   beginUserRequestInfo({ provider, model, startedAt = Date.now() }) {
     this.requestInfo = {
       ...createEmptyRequestInfo(),
@@ -8366,11 +8672,11 @@ class ChatController {
     this.rememberRequestInfo(this.requestInfo);
   }
 
-  async callCodriverVaultTranscribeAudioTool(toolCall, signal, authorization) {
+  async callCodriverVaultTranscribeAudioTool(toolCall, signal, authorization, canDispatchTool) {
     const review = serializeAudioTranscriptionReview(toolCall.audioTranscriptionReview);
     const approvedFile = this.audioReviewFiles.get(toolCall.audioTranscriptionReview);
     const validate = () => {
-      if (signal?.aborted) throw new McpToolCancelledError();
+      if (signal?.aborted || (canDispatchTool && !canDispatchTool())) throw new McpToolCancelledError();
       if (!review || !approvedFile) {
         throw new AudioTranscriptionError("approval-invalidated", "The vault audio transcription approval is unavailable. Request it again.");
       }
@@ -8688,6 +8994,14 @@ class ChatController {
       messages: providerMessages,
       signal: activeRequest?.signal
     };
+    if (provider.type === CHATGPT_PLAN_PROVIDER_ID && !this.isCommandActionSession() &&
+      (phase === "initial" || purpose === "mcp-follow-up")) {
+      request.allowInternetAccess = true;
+    }
+    const effort = snapshot?.reasoningEffort;
+    if (purpose !== "skill-routing" && effort && effort.providerId === provider.id && effort.model === model) {
+      request.reasoningEffort = effort.value;
+    }
     if (snapshot && purpose !== "skill-routing") {
       void this.logDiagnostic("request.snapshot.checked", {
         snapshotId: snapshot.id, commandId: safeDiagnosticLabel(snapshot.commandId),
@@ -8712,11 +9026,15 @@ class ChatController {
         }
       };
     }
+    if (provider.type === CHATGPT_PLAN_PROVIDER_ID && purpose === "mcp-follow-up" && !mcpChainState?.providerContext) {
+      throw new Error("The ChatGPT tool continuation is no longer valid. Review any completed tool actions and send a new request.");
+    }
     if (mcpChainState?.providerContext && typeof mcpChainState.providerContext === "object") {
       const state = this.ensureMcpToolChainState(mcpChainState);
       request.providerContext = state.providerContext;
       request.toolResults = [...state.priorToolResults, ...state.toolResults]
-        .filter((result) => this.isMcpToolContextAvailable(result, state.boundMcpCatalog));
+        .filter((result) => (provider.type !== CHATGPT_PLAN_PROVIDER_ID || state.pendingProviderCallIds.includes(result?.providerCallId)) &&
+          this.isMcpToolContextAvailable(result, state.boundMcpCatalog));
       if (Array.isArray(providerContinuationMessages) && providerContinuationMessages.length > 0) {
         request.continuationMessages = providerContinuationMessages;
       }
@@ -8733,12 +9051,34 @@ class ChatController {
         throw new Error("The vault changed after this provider context was prepared. Send a new request to refresh its evidence.");
       }
       response = await provider.sendMessage(request);
+      if (provider.type === CHATGPT_PLAN_PROVIDER_ID) {
+        if (!response?.isCurrent?.()) throw new Error("The ChatGPT connection changed before the response completed.");
+        if (providerState) {
+          providerState.chatGptConnectionCurrent = response.isCurrent;
+          if (request.toolResults?.some((result) => result.serverId === CODRIVER_VAULT_SERVER_ID &&
+            providerState.pendingProviderCallIds.includes(result.providerCallId))) providerState.chatGptReplayedVaultResults = true;
+        }
+      }
       if (contentPermit !== null && response && typeof response === "object" && purpose !== "skill-routing") {
         this.responseDiagnosticContexts.set(response, { permit: contentPermit, redactor: contentRedactor,
           sessionId: contentSessionId });
       } else contentRedactor.clear();
     } catch (error) {
       contentRedactor.clear();
+      if (loadingMessage) {
+        delete loadingMessage.activityCommentaryPreview;
+        delete loadingMessage.webSearchActivity;
+      }
+      if (provider.type === CHATGPT_PLAN_PROVIDER_ID) {
+        const failure = getChatGptResponseFailure(error);
+        if (failure) {
+          void this.logDiagnostic("provider.chatgpt.response.failed", {
+            phase,
+            requestSnapshotId: snapshot?.id,
+            ...failure
+          }).catch(() => {});
+        }
+      }
       throw error;
     } finally {
       await this.flushProviderProgressRender(activeRequest);
@@ -8746,7 +9086,7 @@ class ChatController {
     if (
       (activeRequest?.streamingRequested === true || provider?.allowResponseRetries === false) &&
       isEmptyProviderResponse(response) &&
-      !didProviderAttemptUnavailableToolCall(response)
+      (provider.type === CHATGPT_PLAN_PROVIDER_ID || !didProviderAttemptUnavailableToolCall(response))
     ) {
       throw new Error(activeRequest?.streamingRequested === true
         ? "The provider returned an empty streaming response."
@@ -8913,21 +9253,21 @@ class ChatController {
     });
   }
 
-  createProviderSystemMessage(requestSkills = this.getRequestSkills(), catalog = null, requestSnapshot = null) {
+  createProviderSystemMessage(requestSkills = this.getRequestSkills(), catalog = null, requestSnapshot = null, planTools = false) {
     return {
       role: "system",
-      content: this.getProviderSystemPrompt(requestSkills, catalog, requestSnapshot)
+      content: this.getProviderSystemPrompt(requestSkills, catalog, requestSnapshot, planTools)
     };
   }
 
-  getProviderSystemPrompt(requestSkills = this.getRequestSkills(), catalog = null, requestSnapshot = null) {
+  getProviderSystemPrompt(requestSkills = this.getRequestSkills(), catalog = null, requestSnapshot = null, planTools = false) {
     const promptSections = [
       requestSnapshot?.corePrompt || createCoreSystemPrompt({
         vaultName: this.app.vault.getName()
       })
     ];
 
-    const skillCatalog = this.createSkillCatalogPrompt();
+    const skillCatalog = planTools ? "" : this.createSkillCatalogPrompt();
     if (skillCatalog) {
       promptSections.push(skillCatalog);
     }
@@ -8946,6 +9286,7 @@ class ChatController {
       }
     }
 
+    if (planTools) promptSections.push("Use only the supplied native functions for tool calls.");
     return promptSections.join("\n\n");
   }
 
@@ -9222,6 +9563,7 @@ class ChatController {
     if (!activeFile || activeFile.extension !== "md") {
       return [];
     }
+    if (this.chatGptSelection && this.getSelectedActiveNoteContextPath() !== activeFile.path) return [];
 
     const metadata = this.app.metadataCache?.getFileCache?.(activeFile);
     if (!metadata) {
@@ -9234,7 +9576,8 @@ class ChatController {
         skill.available !== false &&
         skill.invocation === "model" && !this.isSkillSuppressedForSession(skill)
       )),
-      metadata
+      metadata,
+      (id) => this.resolveSkillId(id)
     );
   }
 
@@ -9250,7 +9593,7 @@ class ChatController {
     ));
   }
 
-  async getRequestRoutingDecision(provider, model, userContent, activeNoteContext, attachmentContext, options = null) {
+  async getRequestRoutingDecision(provider, model, userContent, attachmentContext, routingOptions) {
     const candidateSkills = this.getModelRoutableSkills();
     if (typeof userContent !== "string" || userContent.trim().length === 0) {
       return {
@@ -9260,25 +9603,22 @@ class ChatController {
       };
     }
 
-    const routingOptions = options && typeof options === "object" && !("aborted" in options)
-      ? options
-      : { signal: options };
+    const isPlan = provider.type === CHATGPT_PLAN_PROVIDER_ID;
+    const maxAttempts = isPlan ? 1 : 2;
     const messages = this.createRequestRouterMessages(
       userContent,
       candidateSkills,
-      activeNoteContext,
       attachmentContext,
       routingOptions.pendingContinuation,
-      routingOptions.activeNotePathContext
+      routingOptions.activeNotePathContext,
+      isPlan ? routingOptions.contextBudgetScope?.requestSnapshot?.corePrompt : ""
     );
     const requestStartedAt = Date.now();
-    const activeRequest = routingOptions.activeRequest ?? {
-      signal: routingOptions.signal ?? null
-    };
+    const { activeRequest } = routingOptions;
 
     try {
       let providerMessages = messages;
-      for (let attempt = 1; attempt <= 2; attempt += 1) {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const sent = await this.sendProviderRequestWithBudget({
           phase: attempt === 1 ? "skill-routing" : "skill-routing-retry",
           purpose: "skill-routing",
@@ -9339,18 +9679,19 @@ class ChatController {
           contentLength: String(response?.content ?? "").length,
           providerToolCallCount: Array.isArray(response?.toolCalls) ? response.toolCalls.length : 0,
           finishReason: safeDiagnosticLabel(response?.metadata?.finishReason),
-          willRetry: attempt === 1
+          willRetry: attempt < maxAttempts
         });
-        providerMessages = this.createRequestRouterRetryMessages(messages);
+        if (attempt < maxAttempts) providerMessages = this.createRequestRouterRetryMessages(messages);
       }
 
+      if (isPlan) throw new Error("ChatGPT did not return a valid skill-routing decision. Try again or select a skill manually.");
       return {
         skills: [],
         noteChangeRequested: null,
         continuesPreviousRequest: false
       };
     } catch (error) {
-      if (error?.providerRefusal === true) {
+      if (isPlan || error?.providerRefusal === true) {
         throw error;
       }
       this.completeRequestInfo(null, {
@@ -9368,10 +9709,10 @@ class ChatController {
   createRequestRouterMessages(
     userContent,
     candidateSkills,
-    activeNoteContext,
     attachmentContext,
     pendingContinuation = null,
-    activeNotePathContext = null
+    activeNotePathContext = null,
+    corePrompt = ""
   ) {
     const activeNoteLine = activeNotePathContext?.included
       ? "An active-note path is attached to the task request; its value is withheld from routing."
@@ -9394,6 +9735,7 @@ class ChatController {
       {
         role: "system",
         content: [
+          corePrompt,
           "You are CoDriver's request classifier and skill router.",
           ...skillRoutingInstructions,
           "Also decide whether the user explicitly asks to change an existing note or prepare a concrete reviewable note update.",
@@ -9406,7 +9748,7 @@ class ChatController {
           "Do not call tools. Tool calls are invalid for skill routing.",
           "Return only JSON in this exact shape: {\"skills\":[\"skill-name\"],\"noteChangeRequested\":false,\"continuesPreviousRequest\":false}.",
           `Return at most ${MAX_MODEL_ROUTED_SKILLS} skills. Use an empty array when no skill is clearly useful.`
-        ].join("\n")
+        ].filter(Boolean).join("\n")
       },
       {
         role: "user",
@@ -9485,7 +9827,7 @@ class ChatController {
     }
 
     return {
-      skillId: match[1].trim(),
+      skillId: this.resolveSkillId(match[1].trim()),
       prompt: typeof match[2] === "string" ? match[2].trim() : ""
     };
   }
@@ -9519,6 +9861,12 @@ class ChatController {
         const skill = createSkillFromSource(source, {
           vaultName: this.app.vault.getName()
         });
+        const renamed = getRenamedBuiltinSkill(skill.id);
+        if (renamed && renamed.id === source.renamedBuiltinSkillId) {
+          skill.id = renamed.id;
+          skill.name = renamed.name;
+          skill.command = `skill:${renamed.id}`;
+        }
         applySkillRuntimeAvailability(
           skill,
           this.runtimeSupport.getPlatform?.() === "mobile" ? "mobile" : "desktop"
@@ -9540,7 +9888,7 @@ class ChatController {
         skill.hidden = false;
         skill.required = false;
         skill.source = "user";
-        skill.builtinId = getBuiltinSkill(source.builtinId)?.id || getBuiltinSkill(skill.id)?.id;
+        skill.builtinId = getBuiltinSkill(source.builtinId)?.id;
         skill.enabled = this.isSkillEnabled(skill.id);
         this.skillRegistry.register(skill);
         if (activeExternalSkillIds.has(skill.id)) {
@@ -9870,22 +10218,6 @@ function isEmptyProviderResponse(response) {
   return !stoppedAtProviderLimit && content.length === 0 && toolCalls.length === 0;
 }
 
-function providerResponseHasMcpToolCall(response) {
-  if (Array.isArray(response?.toolCalls) && response.toolCalls.length > 0) {
-    return true;
-  }
-
-  return parseModelResponseForMcpToolCalls(response?.content ?? "").toolCalls.length > 0;
-}
-
-function isConciseNoteChangeClarification(response) {
-  const content = String(response?.content ?? "").trim();
-  return content.length > 0 &&
-    content.length <= MAX_NOTE_CHANGE_CLARIFICATION_CHARS &&
-    !content.includes("```") &&
-    content.endsWith("?");
-}
-
 function didProviderAttemptUnavailableToolCall(response) {
   const content = String(response?.content ?? "").trim();
   const toolCalls = Array.isArray(response?.toolCalls) ? response.toolCalls : [];
@@ -9918,6 +10250,11 @@ function isBlockingMcpToolGroupFollowUp(toolCall) {
 
 function isCompletedMcpToolResult(toolCall) {
   return toolCall?.status === "complete" || toolCall?.status === "error";
+}
+
+function isReadyForMcpFollowUp(toolCall, chainState) {
+  return isCompletedMcpToolResult(toolCall) || (chainState?.providerId === CHATGPT_PLAN_PROVIDER_ID &&
+    toolCall?.status === "rejected" && Boolean(toolCall.providerCallId));
 }
 
 function isResolvedCodriverVaultPatchNoteToolCallAwaitingReview(toolCall) {

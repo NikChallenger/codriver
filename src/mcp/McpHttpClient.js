@@ -23,6 +23,7 @@ class McpHttpClient {
     this.serverSummary = createServerSummary(server);
     this.serverSummary.customHeaderNames = Object.keys(this.headers).sort();
     this.diagnostics = options.diagnostics ?? null;
+    this.canDispatchTool = options.canDispatchTool;
     this.onToolDispatch = options.onToolDispatch;
     this.onDiagnosticSecret = options.onDiagnosticSecret;
   }
@@ -155,6 +156,7 @@ class McpHttpClient {
       };
       response = this.oauthService
         ? await this.oauthService.requestMcp(this.server, { ...request, signal: this.signal,
+            canDispatchTool: payload.method === "tools/call" ? this.canDispatchTool : undefined,
             onDiagnosticSecret: payload.method === "tools/call" ? this.onDiagnosticSecret : undefined,
             onDiagnosticHeaders: payload.method === "tools/call" ? (headers) => this.notifyToolDispatch(headers) : undefined })
         : await this.dispatchRequest(request, payload.method);
@@ -201,7 +203,10 @@ class McpHttpClient {
   }
 
   dispatchRequest(request, method) {
-    if (method === "tools/call") this.notifyToolDispatch(this.headers);
+    if (method === "tools/call") {
+      if (this.canDispatchTool && !this.canDispatchTool()) throw new McpOAuthError("cancelled");
+      this.notifyToolDispatch(this.headers);
+    }
     return requestUrl(request);
   }
 

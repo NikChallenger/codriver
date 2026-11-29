@@ -2,10 +2,11 @@ const { Modal, Notice, Setting } = require("obsidian");
 const { ConnectionRemovalError } = require("../settings/ConnectionRemoval");
 
 class RemovalConfirmationModal extends Modal {
-  constructor(app, { kind, name, secretName, shared, onDelete, onRetry, onClosed }) {
+  constructor(app, { kind, name, description, secretName, shared, onDelete, onRetry, onClosed }) {
     super(app);
     this.kind = kind;
     this.name = name;
+    this.description = description;
     this.secretName = typeof secretName === "string" ? secretName : "";
     this.shared = shared === true;
     this.removeSecret = Boolean(this.secretName) && !this.shared;
@@ -20,6 +21,7 @@ class RemovalConfirmationModal extends Modal {
   onOpen() {
     this.contentEl.empty();
     this.contentEl.createEl("p", { text: `Delete ${this.kind} "${this.name}"?` });
+    if (this.description) this.contentEl.createEl("p", { text: this.description });
     if (this.secretName) {
       const secretInfo = this.contentEl.createDiv({ cls: "codriver-removal-secret-info" });
       const label = secretInfo.createEl("label", { cls: "codriver-removal-secret-label" });

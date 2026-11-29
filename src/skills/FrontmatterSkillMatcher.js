@@ -1,9 +1,9 @@
 const DEFAULT_SKILL_FRONTMATTER_KEY = "codriver-skill";
 
 class FrontmatterSkillMatcher {
-  findMatches(skills, metadata) {
+  findMatches(skills, metadata, resolveSkillId = (id) => id) {
     const frontmatter = metadata.frontmatter ?? {};
-    const requestedSkillNames = normalizeFrontmatterValues(frontmatter[DEFAULT_SKILL_FRONTMATTER_KEY]);
+    const requestedSkillNames = normalizeFrontmatterValues(frontmatter[DEFAULT_SKILL_FRONTMATTER_KEY]).map(resolveSkillId);
 
     return skills.filter((skill) => {
       if (skill.hidden || skill.required || skill.invocation !== "model") {

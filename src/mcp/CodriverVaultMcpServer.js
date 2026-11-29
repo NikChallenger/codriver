@@ -473,13 +473,13 @@ function createDirectApiTool(toolSettings, settings = {}) {
   return {
     name: CODRIVER_API_CALL_TOOL_NAME,
     title: "Direct API call",
-    description: "Call Obsidian or installed plugin API methods and return bounded data. Omit method to discover available methods; for target \"plugin\", also omit pluginId to list loaded plugins. Plugin method paths are relative to the plugin instance, e.g. pluginId \"dataview\", method \"api.query\". Pass positional JSON arguments in args; {\"$file\":\"path\"} references an existing vault file. Callbacks are unsupported.",
+    description: "Call Obsidian or installed plugin API methods and return bounded data. Omit method to discover available methods; for target \"plugin\", also omit pluginId to list loaded plugins. Plugin method paths are relative to the plugin instance. Pass positional JSON arguments in args; {\"$file\":\"path\"} references an existing vault file. Callbacks are unsupported.",
     inputSchema: {
       type: "object",
       properties: {
         target: { type: "string", enum: targets.length ? targets : ["obsidian", "plugin"] },
         pluginId: { type: "string", description: "Exact installed plugin ID for a plugin method call. Omit with method to discover loaded plugins." },
-        method: { type: "string", description: "Exact method path; omit to discover methods. Example: api.query for Dataview." },
+        method: { type: "string", description: "Exact method path; omit to discover methods." },
         args: { type: "array", items: {}, description: "Positional JSON arguments. Defaults to an empty array." }
       },
       required: ["target"],
